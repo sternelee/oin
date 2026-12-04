@@ -550,6 +550,7 @@ fn envelopeResult(a: Allocator, out: tools.Output) Result {
         } else b.appendSlice(a, ",\"too_large\":true") catch {};
         b.append(a, '}') catch {};
     }
+    if (out.read_stamp) |st| b.print(a, ",\"read\":{{\"path\":{f},\"hash\":{f}}}", .{ json.fmtString(st.path), json.fmtString(st.hash) }) catch {};
     b.append(a, '}') catch {};
     return .{ .ok = !out.is_error, .text = b.items };
 }
@@ -569,11 +570,16 @@ fn finish(p: *Pending, k: *Kernel, r: Result) void {
     const name = p.tool.name;
     var post: Post = .{ .content = r.text, .is_error = !r.ok };
     if (p.ran and p.tool.envelope and r.text.len > 0 and r.text[0] == '{') {
-        if (json.parseOrNull(pa, r.text)) |v| if (json.get(v, "content")) |c| if (json.asStr(c)) |text| {
-            post.content = text;
-            if (json.arr(v, "images").len > 0) post.images = json.get(v, "images").?;
-            if (json.get(v, "change")) |ch| post.files = recordChange(k, pa, p.dc.scope.cwd, ch);
-        };
+        if (json.parseOrNull(pa, r.text)) |v| {
+            if (json.get(v, "content")) |c| {
+                if (json.asStr(c)) |text| {
+                    post.content = text;
+                    if (json.arr(v, "images").len > 0) post.images = json.get(v, "images").?;
+                    if (json.get(v, "change")) |ch| post.files = recordChange(k, pa, p.dc.scope.cwd, ch);
+                    if (json.get(v, "read")) |rd| subagent.noteRead(k, p.dc.scope, json.str(rd, "path"), json.str(rd, "hash"));
+                }
+            }
+        }
     }
     // A sub-agent reports {"report", "footer", "child", "usage"}: the
     // report is the content; the footer stays outside the taint frame.
@@ -583,6 +589,16 @@ fn finish(p: *Pending, k: *Kernel, r: Result) void {
             post.footer = json.str(v, "footer");
             post.meta = v;
         };
+    }
+    if (post.files != .null) {
+        const entries = json.items(post.files);
+        if (entries.len > 0) {
+            var entry = entries[entries.len - 1];
+            const before_hash: ?[]const u8 = if (json.get(entry, "before")) |b| json.asStr(b) else null;
+            const wr = subagent.noteWrite(k, p.dc.scope, json.str(entry, "path"), before_hash, json.str(entry, "after"), pa);
+            if (wr.after_hash.len > 0) entry.object.put(pa, "after", .{ .string = wr.after_hash }) catch {};
+            if (wr.note.len > 0) post.content = std.fmt.allocPrint(pa, "{s}\n{s}", .{ post.content, wr.note }) catch post.content;
+        }
     }
     post.content = pa.dupe(u8, post.content) catch post.content;
     p.out = post;

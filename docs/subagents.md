@@ -61,7 +61,13 @@ Two profiles are built in:
 ## Background and worktrees
 
 - **Background** sub-agents keep running while the main agent works. Their reports arrive as messages when they finish. `/agents` lists them, and `/agents stop <id|all>` stops them.
-- **Worktree** sub-agents work in a new git worktree on branch `oi/<id>`. The report lists its commits and diff stat. A worktree with no changes is removed. Use worktrees, or separate files, for sub-agents that write in parallel.
+- **Worktree** sub-agents work in a new git worktree on branch `oi/<id>`. The report lists its commits and diff stat. A worktree with no changes is removed. Use worktrees, or separate files, for normal sub-agents that write in parallel.
+
+For several independent coding tasks in parallel, `/swarm <task>` starts a
+temporary parallel session in the same working tree and branch. Swarms get
+live file-change notices and stale writes are three-way merged; overlapping
+edits are resolved by a `swarm-resolver` child; see
+[Swarm sessions](swarm.md).
 
 ## Permissions
 

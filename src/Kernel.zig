@@ -904,7 +904,7 @@ fn pump(k: *Kernel, done: *const bool, stop_on_cancel: bool) bool {
         k.queue.mu.lockUncancelable(k.io);
         if (k.queue.items.items.len == 0) {
             const js = if (k.ext) |e| e.vtable.pending(e.ptr) else false;
-            if (k.inflight == 0 and !js and k.asks.items.len == 0 and k.agents.queued() == 0) {
+            if (k.inflight == 0 and !js and k.asks.items.len == 0 and k.agents.queued() == 0 and !k.agents.swarmActive()) {
                 k.queue.mu.unlock(k.io);
                 return false;
             }
