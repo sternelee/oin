@@ -14,7 +14,7 @@ const Supervisor = @FieldType(oi.plane.Plane, "mcp");
 const usage =
     \\usage:
     \\  oi mcp list                         configured servers: transport, catalog cache, auth
-    \\  oi mcp login <server>               authorize an HTTP server with OAuth (opens a browser;
+    \\  oi mcp login <server> [--scope <s>] authorize an HTTP server with OAuth (opens a browser;
     \\                                      OI_NO_BROWSER=1 only prints the URL)
     \\  oi mcp logout <server>              forget a server's stored OAuth tokens
     \\  oi mcp resources [server]           list resources (JSON)
@@ -61,14 +61,29 @@ pub fn run(k: *Kernel, arena: Allocator, rest: []const []const u8) u8 {
         return 1;
     }
     if (eql(u8, sub, "login")) {
-        if (args.len != 1) return bad();
-        if (sup.cliLogin(k, arena, args[0], w)) |e| {
+        if (args.len == 0) return bad();
+        var server_name: []const u8 = "";
+        var extra_scopes: []const u8 = "";
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            if (eql(u8, args[i], "--scope") or eql(u8, args[i], "--scopes")) {
+                if (i + 1 >= args.len) return bad();
+                i += 1;
+                extra_scopes = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--scope=")) {
+                extra_scopes = args[i]["--scope=".len..];
+            } else if (server_name.len == 0) {
+                server_name = args[i];
+            } else return bad();
+        }
+        if (server_name.len == 0) return bad();
+        if (sup.cliLogin(k, arena, server_name, extra_scopes, w)) |e| {
             w.flush() catch {};
             std.debug.print("oi: login failed: {s}\n", .{e});
             return 1;
         }
-        const item = std.fmt.allocPrint(arena, "mcp-oauth:{s}", .{args[0]}) catch "";
-        w.print("Logged in to {s}; tokens are stored in {s} as {s}.\n", .{ args[0], oi.secrets.storeOf(arena, k.io, item), item }) catch {};
+        const item = std.fmt.allocPrint(arena, "mcp-oauth:{s}", .{server_name}) catch "";
+        w.print("Logged in to {s}; tokens are stored in {s} as {s}.\n", .{ server_name, oi.secrets.storeOf(arena, k.io, item), item }) catch {};
         return 0;
     }
 

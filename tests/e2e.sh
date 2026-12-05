@@ -1221,6 +1221,62 @@ check "plaintext header credential in mcp.json rejected" '[ $rc -ne 0 ] && grep 
 kill $HFAKE 2>/dev/null; unset OI_KEYCHAIN_FILE
 
 # ---------------------------------------------------------------------------
+section "MCP · 2026-07-28 (stateless, headers, MRTR, tasks, caching, subscriptions, OAuth)"
+W="$T/w-mcp-2026"; mkdir -p "$W/.oi"
+M26PORT=$((40000 + RANDOM % 20000))
+M26LOG="$T/mcp_2026.log"; : > "$M26LOG"
+python3 -I "$ROOT/tests/fixtures/mcp_2026_http.py" $M26PORT "$M26LOG" 2>"$T/mcp_2026.err" & M26FAKE=$!
+for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$M26PORT/" 2>/dev/null && break; sleep 0.1; done
+cat > "$W/.oi/mcp.json" <<EOF
+{"servers": {
+ "s26": {"command": "python3", "args": ["-I", "$ROOT/tests/fixtures/mcp_2026_stdio.py"]},
+ "h26": {"url": "http://127.0.0.1:$M26PORT/mcp"},
+ "a26": {"url": "http://127.0.0.1:$M26PORT/auth/mcp"},
+ "cimd26": {"url": "http://127.0.0.1:$M26PORT/auth/mcp", "oauth": {"client_metadata_url": "https://app.example.com/oauth/oi-client.json"}}
+}}
+EOF
+export OI_KEYCHAIN_FILE="$T/keychain26.json"
+mock s26_1 <<'EOF'
+{"tool":"tool_search","input":{"query":"echo sql bad_header_tool evolving mrtr slow_task async_job","limit":20}}
+{"tools":[{"name":"mcp__s26__echo","input":{"msg":"stateless"}},{"name":"mcp__s26__mrtr_roots","input":{"tag":"t1"}},{"name":"mcp__s26__slow_task","input":{"val":"v1"}},{"name":"mcp__h26__sql","input":{"region":"Hello, 世界","opts":{"limit":42,"dry":true}}},{"name":"mcp__h26__evolving","input":{"tenant":"acme"}},{"name":"mcp__h26__mrtr","input":{}},{"name":"mcp__h26__async_job","input":{"x":"ok"}}]}
+{"tools":[{"name":"read_mcp_resource","input":{"server":"h26","uri":"mem://count"}},{"name":"read_mcp_resource","input":{"server":"h26","uri":"mem://count"}},{"name":"mcp__s26__trigger_change","input":{}},{"name":"mcp__h26__publish_change","input":{}}]}
+{"tool":"tool_search","input":{"query":"fresh"}}
+{"text":"done"}
+EOF
+SCRIPT=s26_1; out=$(run "$W" --yolo -p "mcp 2026-07-28" 2>&1)
+check "2026-07-28 stdio & HTTP server/discover works without initialize" 'grep -q "2026-echo: stateless" <<<"$out" && grep -q "^discover26 /mcp" "$M26LOG" && ! grep -q "^DELETE /mcp" "$M26LOG"' "$out"
+check "invalid x-mcp-header tool is excluded from HTTP tools/list" 'grep -q "rejected tool \"bad_header_tool\"" <<<"$out" && ! grep -q "mcp__h26__bad_header_tool" "$T/s26_1.rec" && grep -q "mcp__h26__sql" "$T/s26_1.rec"' "$out"
+check "x-mcp-header mirrors nested params with Base64 encoding for non-ASCII" 'grep -q "sql ok region=Hello, 世界 limit=42 dry=true" <<<"$out" && grep -q "raw_region==?base64?SGVsbG8sIOS4lueVjA==?=" "$M26LOG"' "$out"
+check "HeaderMismatch (-32020) refreshes tools/list and retries with updated headers" 'grep -q "^evolving26 header_mismatch" "$M26LOG" && grep -q "evolving ok tenant=acme" <<<"$out"' "$out"
+check "MRTR input_required fulfills roots/list and echoes requestState (stdio + HTTP)" 'grep -q "mrtr ok state=opaque-state-42 root=file://.*w-mcp-2026 tag=t1" <<<"$out" && grep -q "http-mrtr state=http-state-99 root=file://.*w-mcp-2026" <<<"$out"' "$out"
+check "Tasks extension polls tasks/get and answers tasks/update (stdio + HTTP)" 'grep -q "task done val=v1 root=file://.*w-mcp-2026" <<<"$out" && grep -q "http-task done x=ok" <<<"$out"' "$out"
+check "resources/read caches within ttlMs (two reads hit server once)" '[ "$(grep -o "read#1" "$T/s26_1.rec" | wc -l)" -ge 2 ] && ! grep -q "read#2" "$T/s26_1.rec"' "$out"
+check "subscriptions/listen invalidates catalogs on tools/list_changed (stdio + HTTP)" 'grep -q "mcp__s26__fresh26" "$T/s26_1.rec" && grep -q "mcp__h26__fresh_http26" "$T/s26_1.rec"' "$out"
+check "catalog TTL & cacheScope stored in SQLite" '[ "$(sqlite3 "$OI_DB" "select count(*) from mcp_catalog where server='"'"'h26'"'"' and expires_ns > 0 and cache_scope='"'"'public'"'"'")" -ge 5 ]'
+
+# 2026-07-28 OAuth: DCR application_type=native, RFC 9207 iss validation, 403 insufficient_scope step-up, and CIMD
+(cd "$W" && OI_NO_BROWSER=1 timeout 60 "$OI" mcp login a26 > "$T/login26.out" 2>&1) & LOGIN=$!
+URL=""; for _ in $(seq 100); do URL=$(grep -o "http://127.0.0.1:$M26PORT/as/authorize?[^ ]*" "$T/login26.out" 2>/dev/null); [ -n "$URL" ] && break; sleep 0.1; done
+code=$(curl -s -L -o /dev/null -w '%{http_code}' "$URL"); wait $LOGIN; rc=$?
+check "2026-07-28 OAuth DCR sends application_type=native and validates RFC 9207 iss" '[ $rc -eq 0 ] && [ "$code" = 200 ] && grep -q "^register26 app_type=native" "$M26LOG" && grep -q "^authorize26 ok cimd=False scope=mcp.read" "$M26LOG"' "$(cat "$T/login26.out"; cat "$M26LOG")"
+mock s26_auth <<'EOF'
+{"tool":"mcp__a26__write_op","input":{}}
+{"text":"done"}
+EOF
+SCRIPT=s26_auth; out=$(run "$W" --yolo -p "step-up" 2>&1)
+check "403 insufficient_scope surfaces step-up login command with unioned scopes" 'grep -q "requires additional OAuth scope \"mcp.write\"" <<<"$out" && grep -q "oi mcp login a26 --scope \"mcp.read mcp.write\"" <<<"$out"' "$out"
+(cd "$W" && OI_NO_BROWSER=1 timeout 60 "$OI" mcp login a26 --scope "mcp.write" > "$T/login26_step.out" 2>&1) & LOGIN=$!
+URL=""; for _ in $(seq 100); do URL=$(grep -o "http://127.0.0.1:$M26PORT/as/authorize?[^ ]*" "$T/login26_step.out" 2>/dev/null); [ -n "$URL" ] && break; sleep 0.1; done
+code=$(curl -s -L -o /dev/null -w '%{http_code}' "$URL"); wait $LOGIN; rc=$?
+SCRIPT=s26_auth; out=$(run "$W" --yolo -p "after step-up" 2>&1)
+check "oi mcp login --scope unions existing and new scopes and succeeds" '[ $rc -eq 0 ] && [ "$code" = 200 ] && grep -q "write ok scopes=mcp.read mcp.write" <<<"$out"' "$out"
+(cd "$W" && OI_NO_BROWSER=1 timeout 60 "$OI" mcp login cimd26 > "$T/login26_cimd.out" 2>&1) & LOGIN=$!
+URL=""; for _ in $(seq 100); do URL=$(grep -o "http://127.0.0.1:$M26PORT/as/authorize?[^ ]*" "$T/login26_cimd.out" 2>/dev/null); [ -n "$URL" ] && break; sleep 0.1; done
+code=$(curl -s -L -o /dev/null -w '%{http_code}' "$URL"); wait $LOGIN; rc=$?
+check "Client ID Metadata Documents (CIMD) used without DCR when AS supports it" '[ $rc -eq 0 ] && [ "$code" = 200 ] && grep -q "^authorize26 ok cimd=True" "$M26LOG" && [ "$(grep -c "^register26 " "$M26LOG")" = 2 ]' "$(cat "$T/login26_cimd.out"; cat "$M26LOG")"
+kill $M26FAKE 2>/dev/null; unset OI_KEYCHAIN_FILE
+
+# ---------------------------------------------------------------------------
 section "Harness · search, images, @-mentions, commands, skills, /compact"
 PNG_B64="iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII="
 W="$T/wf"; mkdir -p "$W/src/sub" "$W/.oi/commands" "$W/.oi/skills/demo" "$W/ignored"
