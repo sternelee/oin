@@ -66,6 +66,7 @@ pub const list = [_]Command{
     .{ .name = "tools", .desc = "List the tools the model can see right now" },
     .{ .name = "plugins", .desc = "List loaded plugins" },
     .{ .name = "agents", .args = "[stop <id|all>]", .desc = "List sub-agent types and this session's sub-agents, or stop running ones" },
+    .{ .name = "swarm", .args = "[stop <id|all> | <task>]", .desc = "Start a temporary parallel session in this workspace (joins the conversation when done), or list swarm sessions" },
     .{ .name = "reload", .desc = "Hot-reload plugins, agent profiles, commands and skills" },
     .{ .name = "shells", .args = "[kill <id>]", .desc = "List background shells, or stop one" },
     .{ .name = "skills", .desc = "List installed skills (run one with /<name>)" },
@@ -444,6 +445,39 @@ pub const Session = struct {
                 return false;
             }
             try listAgents(k, a, w, s.sid);
+        } else if (eql(u8, name, "swarm")) {
+            const rest = util.trimSpace(line[first.len..]);
+            if (rest.len == 0 or eql(u8, rest, "status")) {
+                try oi.subagent.describeSwarms(k, a, s.sid, w);
+                return false;
+            }
+            if (eql(u8, rest, "stop") or std.mem.startsWith(u8, rest, "stop ")) {
+                const which = util.trimSpace(rest[4..]);
+                if (!(which.len == 0 or eql(u8, which, "all") or std.mem.startsWith(u8, which, "s_"))) {
+                    try w.writeAll("usage: /swarm stop <id|all>\n");
+                    return false;
+                }
+                const n = oi.subagent.stopSwarms(k, s.sid, which);
+                try w.print("{s}\n", .{if (n == 0) "no matching swarm sessions" else std.fmt.allocPrint(a, "stopping {d} swarm session{s}", .{ n, if (n == 1) "" else "s" }) catch "stopping swarm sessions"});
+                return false;
+            }
+            if (s.sid.len == 0) {
+                const sid = k.newSession(a) catch {
+                    try w.writeAll("could not create a session for the swarm\n");
+                    return false;
+                };
+                s.setSid(sid);
+            }
+            const msg = oi.subagent.requestSwarm(k, a, s.sid, rest) catch |e| {
+                switch (e) {
+                    error.Empty => try w.writeAll("usage: /swarm <task>\n"),
+                    error.NoSession => try w.writeAll("send a message first (the swarm needs a parent session)\n"),
+                    error.ReadOnly => try w.writeAll("swarm sessions write files; leave read-only mode first\n"),
+                    error.OutOfMemory => try w.writeAll("out of memory\n"),
+                }
+                return false;
+            };
+            try w.print("{s}\n", .{msg});
         } else if (eql(u8, name, "tools")) {
             const path = if (s.sid.len > 0) k.store.headPath(a, s.sid) catch &.{} else &.{};
             const scope = try oi.Scope.create(k, .{ .sid = s.sid });

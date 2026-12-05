@@ -1453,6 +1453,11 @@ pub const Ui = struct {
         ui.ed.hist_idx = ui.ed.history.items.len;
         ui.scroll = 0;
         if (text[0] == '/') return ui.runCommand(text);
+        if (ui.s.sid.len > 0 and ui.k.scopeOf(ui.s.sid) != null) {
+            ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
+            ui.setHint("queued · an agent turn is already running");
+            return;
+        }
         if (ui.in_kernel) {
             ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
             ui.setHint("queued · runs when this turn ends");
@@ -1466,10 +1471,11 @@ pub const Ui = struct {
         var words = std.mem.tokenizeAny(u8, line, " \t\n");
         const first: []const u8 = words.next() orelse "/";
         const cmd = repl.find(first[1..]);
+        const session_busy = ui.s.sid.len > 0 and ui.k.scopeOf(ui.s.sid) != null;
         if (cmd == null and repl.isKernelCommand(ui.k, line)) {
-            if (ui.in_kernel) {
+            if (ui.in_kernel or session_busy) {
                 ui.queue.append(ui.gpa, ui.gpa.dupe(u8, line) catch return) catch {};
-                ui.setHint("queued · runs when this turn ends");
+                ui.setHint(if (ui.in_kernel) "queued · runs when this turn ends" else "queued · an agent turn is already running");
                 return;
             }
             return ui.runTurn(line);
@@ -1479,8 +1485,9 @@ pub const Ui = struct {
             ui.quit = true;
             return;
         }
-        if (ui.in_kernel and !repl.is(cmd, "help")) {
-            ui.setHint("commands wait for the turn: ctrl+c cancels it");
+        if ((ui.in_kernel or session_busy) and !repl.is(cmd, "help") and !repl.is(cmd, "swarm")) {
+            ui.queue.append(ui.gpa, ui.gpa.dupe(u8, line) catch return) catch {};
+            ui.setHint(if (ui.in_kernel) "queued · runs when this turn ends" else "queued · an agent turn is already running");
             return;
         }
         if (repl.is(cmd, "new")) {
@@ -2303,7 +2310,7 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
         var timeout: i32 = 250;
         if (armed(ui.io, ui.ed.ctrl_c_at, 2000) or armed(ui.io, ui.ed.esc_at, 1000) or armed(ui.io, ui.hint_at, 3000) or armed(ui.io, ui.toast_at, 2000)) timeout = 100;
         // background agents keep running while the prompt is idle
-        if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.asks.items.len > 0 or ui.s.mcp_state == .fetching or ui.s.login_pending != null or k.catalog_refreshing) {
+        if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.agents.swarmActive() or k.asks.items.len > 0 or ui.s.mcp_state == .fetching or ui.s.login_pending != null or k.catalog_refreshing) {
             k.pumpFor(20);
             timeout = 30;
         } else if (k.timerDueIn()) |ms| {

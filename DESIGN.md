@@ -237,7 +237,7 @@ Each step rebuilds the model context from the path from the root to the head, so
 
 ## Status and open work
 
-Built: the native core (CLI and terminal UI, streaming LLM client, core tools, SQLite event tree), the quickjs-ng plane (reversible plugins, Codemode, lazy `tool_search`, MCP over stdio and streamable HTTP with OAuth, resources and prompts), ACP (v1 and v2) and the HTTP + SSE daemon with concurrent sessions, the C ABI, checkpoints, replay, the OS sandbox and keychain secrets, the asynchronous loop with scopes, and sub-agents (profiles, fresh and forked context, background children, worktree isolation, structured reports). Beyond those:
+Built: the native core (CLI and terminal UI, streaming LLM client, core tools, SQLite event tree), the quickjs-ng plane (reversible plugins, Codemode, lazy `tool_search`, MCP over stdio and streamable HTTP with OAuth, resources and prompts), ACP (v1 and v2) and the HTTP + SSE daemon with concurrent sessions, the C ABI, checkpoints, replay, the OS sandbox and keychain secrets, the asynchronous loop with scopes, sub-agents (profiles, fresh and forked context, background children, worktree isolation, structured reports), and swarm sessions (`/swarm`: parallel sessions sharing one working tree and branch, with live change notices and automatic conflict resolution). Beyond those:
 
 - four native wire APIs over `std.http`: Anthropic Messages, OpenAI Responses, chat completions and Gemini,
 - a model catalog from a built-in snapshot plus models.dev, with providers including DeepSeek, OpenRouter, OpenCode Zen and local servers,
