@@ -1,6 +1,6 @@
 # Integrations
 
-oi can be driven by other programs in three ways, and from a browser with the web UI. All of them share sessions, approvals and sub-agents with the terminal UI.
+oi can be driven by other programs in three ways, from a browser with the web UI, and from a native desktop app. All of them share sessions, approvals and sub-agents with the terminal UI.
 
 ## ACP (`oi rpc`)
 
@@ -48,6 +48,10 @@ To use it from a phone, run `oi serve --web --host` and open the `Network:` or `
 The sidebar groups sessions by project. "New session" opens the home page, where the headline picks the project the session starts in; its last entry, Add project, browses the server's folders (type a path, Tab opens a folder, Enter adds the typed path). The UI streams turns, shows tool calls and their output, and asks for approvals with the diff. It picks the model per prompt, expands slash commands, attaches files (the paperclip: "From this device" uploads one, "From oi's machine" browses the server; either inserts `@path`) and pasted images, rewinds to an earlier message ("Edit from here") and exports checkpoints. Sub-agent approvals appear in their parent session.
 
 The page is a single file embedded in the binary. It is served without the token, cannot be framed by another site, and renders model output through a sanitizer.
+
+## Native app (`app/`)
+
+The native desktop client in [`app/`](../app/README.md) is a separate Zig package built with [nanoui](https://github.com/justrach/nanoui). It draws the conversation as a native GPU window, talks to the same `oi serve` HTTP+SSE API, and starts a local daemon itself when none is running. See its [README](../app/README.md) for flags, shortcuts and packaging.
 
 ## C library (`liboi`)
 

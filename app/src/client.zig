@@ -1,0 +1,433 @@
+//! The app's link to `oi serve`: a request worker and the live event stream.
+//! Both run off the UI thread and hand the view small messages to drain.
+const std = @import("std");
+const Io = std.Io;
+const http = std.http;
+const nanoui = @import("nanoui");
+const sse = @import("sse.zig");
+const jsonx = @import("jsonx.zig");
+const Allocator = std.mem.Allocator;
+
+pub const SessionRequest = struct {
+    id: []const u8,
+    /// The app's prompt generation when this load was asked for. A reply
+    /// that arrives after a newer prompt is stale and must not replace the
+    /// optimistic conversation.
+    epoch: u64 = 0,
+};
+
+pub const Request = union(enum) {
+    health,
+    sessions,
+    models,
+    commands,
+    permissions,
+    session: SessionRequest,
+    create: []const u8,
+    prompt: struct { sid: []const u8, text: []const u8, model: []const u8 },
+    cancel: []const u8,
+    answer: struct { id: []const u8, decision: []const u8 },
+};
+
+pub const Kind = enum {
+    health,
+    sessions,
+    session,
+    create,
+    prompt,
+    cancel,
+    models,
+    commands,
+    permissions,
+    answer,
+    event,
+    sse_open,
+    sse_error,
+    failure,
+};
+
+pub const Message = struct {
+    kind: Kind,
+    status: u16 = 0,
+    body: []u8 = &.{},
+    /// The SSE event name, for `.event`.
+    tag: []u8 = &.{},
+    /// For `.session`: the epoch the request was sent with.
+    epoch: u64 = 0,
+};
+
+pub const Client = struct {
+    gpa: Allocator,
+    io: Io,
+    base_url: []const u8,
+    token: []const u8,
+    window: ?*nanoui.Window = null,
+    mu: Io.Mutex = .init,
+    pending: std.ArrayList(Request) = .empty,
+    messages: std.ArrayList(Message) = .empty,
+    stopping: std.atomic.Value(bool) = .init(false),
+
+    pub fn create(gpa: Allocator, io: Io, base_url: []const u8, token: []const u8) !*Client {
+        const self = try gpa.create(Client);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .base_url = try gpa.dupe(u8, base_url),
+            .token = try gpa.dupe(u8, token),
+        };
+        return self;
+    }
+
+    pub fn attach(self: *Client, window: ?*nanoui.Window) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.window = window;
+    }
+
+    pub fn start(self: *Client) !void {
+        const worker = try std.Thread.spawn(.{}, workerMain, .{self});
+        worker.detach();
+        const stream = try std.Thread.spawn(.{}, streamMain, .{self});
+        stream.detach();
+    }
+
+    pub fn stop(self: *Client) void {
+        self.stopping.store(true, .release);
+        self.mu.lockUncancelable(self.io);
+        self.window = null;
+        self.mu.unlock(self.io);
+    }
+
+    /// Queues a request; its strings are copied and freed by the worker.
+    pub fn send(self: *Client, req: Request) void {
+        const owned = self.ownRequest(req) catch return;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.pending.append(self.gpa, owned) catch self.freeRequest(owned);
+    }
+
+    /// Swaps the arrived messages into `out` (which must be empty). The
+    /// caller frees each with `freeMessage`.
+    pub fn drain(self: *Client, out: *std.ArrayList(Message)) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        std.mem.swap(std.ArrayList(Message), out, &self.messages);
+    }
+
+    pub fn freeMessage(self: *Client, msg: Message) void {
+        if (msg.body.len > 0) self.gpa.free(msg.body);
+        if (msg.tag.len > 0) self.gpa.free(msg.tag);
+    }
+
+    fn ownRequest(self: *Client, req: Request) !Request {
+        return switch (req) {
+            .health, .sessions, .models, .commands, .permissions => req,
+            .session => |s| .{ .session = .{ .id = try self.gpa.dupe(u8, s.id), .epoch = s.epoch } },
+            .create => |cwd| .{ .create = try self.gpa.dupe(u8, cwd) },
+            .cancel => |id| .{ .cancel = try self.gpa.dupe(u8, id) },
+            .prompt => |p| .{ .prompt = .{
+                .sid = try self.gpa.dupe(u8, p.sid),
+                .text = try self.gpa.dupe(u8, p.text),
+                .model = try self.gpa.dupe(u8, p.model),
+            } },
+            .answer => |a| .{ .answer = .{
+                .id = try self.gpa.dupe(u8, a.id),
+                .decision = try self.gpa.dupe(u8, a.decision),
+            } },
+        };
+    }
+
+    fn freeRequest(self: *Client, req: Request) void {
+        switch (req) {
+            .health, .sessions, .models, .commands, .permissions => {},
+            .session => |s| self.gpa.free(s.id),
+            .create => |cwd| self.gpa.free(cwd),
+            .cancel => |id| self.gpa.free(id),
+            .prompt => |p| {
+                self.gpa.free(p.sid);
+                self.gpa.free(p.text);
+                self.gpa.free(p.model);
+            },
+            .answer => |a| {
+                self.gpa.free(a.id);
+                self.gpa.free(a.decision);
+            },
+        }
+    }
+
+    fn push(self: *Client, msg: Message) void {
+        self.mu.lockUncancelable(self.io);
+        self.messages.append(self.gpa, msg) catch {
+            self.mu.unlock(self.io);
+            if (msg.body.len > 0) self.gpa.free(msg.body);
+            if (msg.tag.len > 0) self.gpa.free(msg.tag);
+            return;
+        };
+        const window = self.window;
+        self.mu.unlock(self.io);
+        // The window is read under the same lock as `attach`/`stop`, so a
+        // reply arriving during shutdown cannot redraw a destroyed window.
+        if (window) |w| w.redrawFromAnyThread();
+    }
+
+    fn pushText(self: *Client, kind: Kind, status: u16, body: []const u8) void {
+        self.pushTextAt(kind, status, body, 0);
+    }
+
+    fn pushTextAt(self: *Client, kind: Kind, status: u16, body: []const u8, epoch: u64) void {
+        self.push(.{
+            .kind = kind,
+            .status = status,
+            .body = self.gpa.dupe(u8, body) catch "",
+            .epoch = epoch,
+        });
+    }
+
+    fn pushError(self: *Client, message: []const u8) void {
+        self.pushText(.failure, 0, message);
+    }
+};
+
+fn authValue(a: Allocator, token: []const u8) []const u8 {
+    if (token.len == 0) return "";
+    return std.fmt.allocPrint(a, "Bearer {s}", .{token}) catch "";
+}
+
+const Fetched = struct {
+    status: u16 = 0,
+    body: []u8 = &.{},
+};
+
+fn fetchJson(client: *Client, method: http.Method, path: []const u8, payload: []const u8) !Fetched {
+    var arena: std.heap.ArenaAllocator = .init(client.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try std.fmt.allocPrint(a, "{s}{s}", .{ client.base_url, path });
+    const auth = authValue(a, client.token);
+    const extra: []const http.Header = &.{.{ .name = "accept", .value = "application/json" }};
+    var body: Io.Writer.Allocating = .init(a);
+    defer body.deinit();
+    var hc: http.Client = .{ .allocator = a, .io = client.io };
+    defer hc.deinit();
+    const res = hc.fetch(.{
+        .location = .{ .url = url },
+        .method = method,
+        .payload = if (method == .POST) payload else null,
+        .keep_alive = false,
+        .headers = .{
+            .authorization = if (auth.len > 0) .{ .override = auth } else .default,
+            .content_type = if (method == .POST) .{ .override = "application/json" } else .default,
+        },
+        .extra_headers = extra,
+        .response_writer = &body.writer,
+    }) catch |e| {
+        return .{ .status = 0, .body = try client.gpa.dupe(u8, @errorName(e)) };
+    };
+    return .{ .status = @backingInt(res.status), .body = try client.gpa.dupe(u8, body.written()) };
+}
+
+fn postBody(a: Allocator, value: anytype) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, value, .{});
+}
+
+fn workerMain(self: *Client) void {
+    while (!self.stopping.load(.acquire)) {
+        var req: ?Request = null;
+        self.mu.lockUncancelable(self.io);
+        if (self.pending.items.len > 0) req = self.pending.orderedRemove(0);
+        self.mu.unlock(self.io);
+        if (req) |r| {
+            handle(self, r);
+            self.freeRequest(r);
+        } else {
+            Io.sleep(self.io, Io.Duration.fromMilliseconds(40), .awake) catch return;
+        }
+    }
+}
+
+fn handle(self: *Client, req: Request) void {
+    switch (req) {
+        .health => {
+            const res = fetchJson(self, .GET, "/health", "") catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.health, res.status, res.body);
+        },
+        .sessions => {
+            const res = fetchJson(self, .GET, "/session?limit=200", "") catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.sessions, res.status, res.body);
+        },
+        .models => {
+            const res = fetchJson(self, .GET, "/models", "") catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.models, res.status, res.body);
+        },
+        .commands => {
+            const res = fetchJson(self, .GET, "/commands", "") catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.commands, res.status, res.body);
+        },
+        .permissions => {
+            const res = fetchJson(self, .GET, "/permission", "") catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.permissions, res.status, res.body);
+        },
+        .session => |s| {
+            const path = std.fmt.allocPrint(self.gpa, "/session/{s}", .{s.id}) catch return;
+            defer self.gpa.free(path);
+            const res = fetchJson(self, .GET, path, "") catch |e| {
+                self.pushTextAt(.session, 0, @errorName(e), s.epoch);
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushTextAt(.session, res.status, res.body, s.epoch);
+        },
+        .create => |cwd| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const payload = if (cwd.len > 0)
+                postBody(a, .{ .cwd = cwd }) catch return
+            else
+                postBody(a, .{}) catch return;
+            const res = fetchJson(self, .POST, "/session", payload) catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.create, res.status, res.body);
+        },
+        .prompt => |p| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const Body = struct { text: []const u8, model: ?[]const u8 = null };
+            const payload = postBody(a, Body{
+                .text = p.text,
+                .model = if (p.model.len > 0) p.model else null,
+            }) catch return;
+            const path = std.fmt.allocPrint(a, "/session/{s}/prompt", .{p.sid}) catch return;
+            const res = fetchJson(self, .POST, path, payload) catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.prompt, res.status, res.body);
+        },
+        .cancel => |id| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const path = std.fmt.allocPrint(a, "/session/{s}/cancel", .{id}) catch return;
+            const res = fetchJson(self, .POST, path, "") catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.cancel, res.status, res.body);
+        },
+        .answer => |ans| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const payload = postBody(a, .{ .decision = ans.decision }) catch return;
+            const path = std.fmt.allocPrint(a, "/permission/{s}", .{ans.id}) catch return;
+            const res = fetchJson(self, .POST, path, payload) catch |e| {
+                self.pushError(@errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.answer, res.status, res.body);
+        },
+    }
+}
+
+fn onSse(ctx: *Client, event: []const u8, data: []const u8) void {
+    ctx.push(.{
+        .kind = .event,
+        .body = ctx.gpa.dupe(u8, data) catch return,
+        .tag = ctx.gpa.dupe(u8, event) catch return,
+    });
+}
+
+fn openStream(self: *Client) !void {
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uri = try std.Uri.parse(try std.fmt.allocPrint(a, "{s}/events", .{self.base_url}));
+    const auth = authValue(a, self.token);
+    var hc: http.Client = .{ .allocator = a, .io = self.io };
+    defer hc.deinit();
+    var req = try hc.request(.GET, uri, .{
+        .keep_alive = false,
+        .headers = .{ .authorization = if (auth.len > 0) .{ .override = auth } else .default },
+        .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
+    });
+    defer req.deinit();
+    try req.sendBodiless();
+    var response = try req.receiveHead(&.{});
+    if (response.head.status != .ok) return error.BadStatus;
+    if (req.connection) |conn| conn.closing = true;
+    self.pushText(.sse_open, 200, "");
+    var transfer_buf: [16 * 1024]u8 = undefined;
+    var decompress: http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buf, &decompress, &.{});
+    var parser: sse.Parser = .init(self.gpa, .init(self, onSse));
+    defer parser.deinit();
+    while (!self.stopping.load(.acquire)) {
+        if (reader.bufferedLen() == 0) {
+            reader.fillMore() catch |e| switch (e) {
+                error.EndOfStream => {
+                    // A final event may lack its blank-line terminator.
+                    parser.finish() catch {};
+                    break;
+                },
+                else => return e,
+            };
+        }
+        try parser.feed(reader.buffered());
+        reader.tossBuffered();
+    }
+}
+
+fn streamMain(self: *Client) void {
+    while (!self.stopping.load(.acquire)) {
+        openStream(self) catch |e| {
+            self.pushText(.sse_error, 0, @errorName(e));
+            Io.sleep(self.io, Io.Duration.fromMilliseconds(900), .awake) catch return;
+            continue;
+        };
+        if (!self.stopping.load(.acquire)) {
+            self.pushText(.sse_error, 0, "stream ended");
+            Io.sleep(self.io, Io.Duration.fromMilliseconds(500), .awake) catch return;
+        }
+    }
+}
+
+test "client request ownership" {
+    var client = try Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    defer {
+        client.gpa.free(client.base_url);
+        client.gpa.free(client.token);
+        client.gpa.destroy(client);
+    }
+    const req = try client.ownRequest(.{ .prompt = .{ .sid = "s1", .text = "hi", .model = "m" } });
+    try std.testing.expectEqualStrings("hi", req.prompt.text);
+    client.freeRequest(req);
+}

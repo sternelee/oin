@@ -1,7 +1,7 @@
 # Architecture
 
 ```
-clients      terminal UI / line mode · ACP v1/v2 stdio (oi rpc) · HTTP+SSE (oi serve) · C ABI (liboi)
+clients      terminal UI / line mode · native app (nanoui, HTTP+SSE) · ACP v1/v2 stdio (oi rpc) · HTTP+SSE (oi serve) · C ABI (liboi)
                                    │ all drive one Kernel
 kernel       event-sourced SQLite tree · capability gate · LLM supervisor (std.http SSE)
 (Zig)        Turn state machines in Scopes (root agents + sub-agents) · worker-thread jobs

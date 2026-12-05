@@ -1,0 +1,20 @@
+.{
+    .name = .oi_app,
+    .version = "0.1.0",
+    .fingerprint = 0x7903bf394236b19a,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .nanoui = .{
+            .url = "git+https://github.com/justrach/nanoui#v0.14.13",
+            .hash = "nanoui-0.14.13-we0KMYBiZwDUWsln0omuafR20TJoXw46X5GZmFoxamJk",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "macos",
+        "assets",
+        "README.md",
+    },
+}
