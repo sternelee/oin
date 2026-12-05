@@ -165,6 +165,17 @@ fn migrate(db: sqlite.Db) !void {
             \\COMMIT;
         );
     }
+    if (v < 4) {
+        // v4: MCP 2026-07-28 catalog cache freshness (ttlMs) and cacheScope/auth binding
+        try db.exec(
+            \\BEGIN;
+            \\ALTER TABLE mcp_catalog ADD COLUMN expires_ns INTEGER NOT NULL DEFAULT 0;
+            \\ALTER TABLE mcp_catalog ADD COLUMN cache_scope TEXT NOT NULL DEFAULT '';
+            \\ALTER TABLE mcp_catalog ADD COLUMN auth_hash TEXT NOT NULL DEFAULT '';
+            \\PRAGMA user_version = 4;
+            \\COMMIT;
+        );
+    }
 }
 
 pub fn close(s: *Store) void {
@@ -472,6 +483,15 @@ pub const CatalogRow = struct {
     schema: []const u8,
 };
 
+pub const CatalogMeta = struct {
+    /// Unix nanoseconds when the cached catalog becomes stale (0 = no explicit TTL).
+    expires_ns: i64 = 0,
+    /// "public", "private", or "" (legacy).
+    cache_scope: []const u8 = "",
+    /// Digest of the authorization context when `cache_scope` is "private".
+    auth_hash: []const u8 = "",
+};
+
 pub fn catalogGet(s: *Store, a: Allocator, server: []const u8) Error![]CatalogRow {
     var st = try s.db.prepare("SELECT server, name, description, schema FROM mcp_catalog WHERE server = ? ORDER BY name", .{server});
     defer st.deinit();
@@ -485,13 +505,37 @@ pub fn catalogGet(s: *Store, a: Allocator, server: []const u8) Error![]CatalogRo
     return out.toOwnedSlice(a);
 }
 
+/// True when `server` has a cached catalog that is still fresh for `auth_hash`.
+/// Rows with `expires_ns == 0` come from legacy servers without `ttlMs` and
+/// stay fresh until invalidated; private rows are only fresh for the same
+/// authorization context.
+pub fn catalogFresh(s: *Store, server: []const u8, auth_hash: []const u8) Error!bool {
+    var st = try s.db.prepare("SELECT expires_ns, cache_scope, auth_hash FROM mcp_catalog WHERE server = ? LIMIT 1", .{server});
+    defer st.deinit();
+    if (!try st.step()) return false;
+    const expires_ns = st.int(0);
+    const scope = st.text(1);
+    const stored_auth = st.text(2);
+    if (std.mem.eql(u8, scope, "private") and !std.mem.eql(u8, stored_auth, auth_hash)) return false;
+    if (expires_ns > 0 and util.nowNs(s.io) >= expires_ns) return false;
+    return true;
+}
+
 pub fn catalogPut(s: *Store, server: []const u8, rows: []const CatalogRow) Error!void {
+    return s.catalogPutWithMeta(server, rows, .{});
+}
+
+pub fn catalogPutWithMeta(s: *Store, server: []const u8, rows: []const CatalogRow, meta: CatalogMeta) Error!void {
     try s.db.exec("BEGIN");
     errdefer s.db.exec("ROLLBACK") catch {};
     try s.db.run("DELETE FROM mcp_catalog WHERE server = ?", .{server});
     const ts = util.nowNs(s.io);
+    const auth = if (std.mem.eql(u8, meta.cache_scope, "private")) meta.auth_hash else "";
     for (rows) |r| {
-        try s.db.run("INSERT OR REPLACE INTO mcp_catalog(server, name, description, schema, fetched_ns) VALUES (?, ?, ?, ?, ?)", .{ server, r.name, r.description, r.schema, ts });
+        try s.db.run(
+            "INSERT OR REPLACE INTO mcp_catalog(server, name, description, schema, fetched_ns, expires_ns, cache_scope, auth_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            .{ server, r.name, r.description, r.schema, ts, meta.expires_ns, meta.cache_scope, auth },
+        );
     }
     try s.db.exec("COMMIT");
 }
@@ -527,4 +571,21 @@ test "append, path, rewind" {
     const kids = try s.children(a, sid);
     try std.testing.expectEqual(@as(usize, 1), kids.len);
     try std.testing.expectEqualStrings("explore", kids[0].agent);
+
+    // MCP 2026-07-28 catalog TTL & cacheScope
+    const rows = [_]CatalogRow{.{ .server = "srv", .name = "ping", .description = "d", .schema = "{}" }};
+    // Legacy (expires_ns == 0) stays fresh
+    try s.catalogPut("srv", &rows);
+    try std.testing.expect(try s.catalogFresh("srv", ""));
+    // Positive future TTL + public scope is fresh for any auth_hash
+    const now = util.nowNs(io);
+    try s.catalogPutWithMeta("srv", &rows, .{ .expires_ns = now + 60 * std.time.ns_per_s, .cache_scope = "public", .auth_hash = "aaa" });
+    try std.testing.expect(try s.catalogFresh("srv", "bbb"));
+    // Private scope is only fresh for matching auth_hash
+    try s.catalogPutWithMeta("srv", &rows, .{ .expires_ns = now + 60 * std.time.ns_per_s, .cache_scope = "private", .auth_hash = "aaa" });
+    try std.testing.expect(try s.catalogFresh("srv", "aaa"));
+    try std.testing.expect(!try s.catalogFresh("srv", "bbb"));
+    // Expired TTL is stale
+    try s.catalogPutWithMeta("srv", &rows, .{ .expires_ns = now - 1, .cache_scope = "public" });
+    try std.testing.expect(!try s.catalogFresh("srv", ""));
 }

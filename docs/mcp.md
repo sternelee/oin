@@ -18,15 +18,27 @@ Configure servers in `.oi/mcp.json` or `~/.config/oi/mcp.json`. Use `command` fo
 - **Stdio servers run in the sandbox** when it's on, like `bash`. Remote servers must use `https` (plain `http` only for localhost) and are off with `--no-net`.
 - **Tool results** pass text and images to the model. Other content becomes a short placeholder.
 
+## Protocol
+
+oi speaks MCP **2026-07-28** (stateless per-request `_meta`, `server/discover`, `Mcp-Method` / `Mcp-Name` / `Mcp-Param-*` (`x-mcp-header`) routing headers, `ttlMs` / `cacheScope` caching, Multi Round-Trip Requests, `subscriptions/listen`, and the `io.modelcontextprotocol/tasks` extension) and automatically falls back to legacy handshake-based servers (`2025-11-25`, `2025-06-18`, `2025-03-26`).
+
 ## OAuth
 
-Run `oi mcp login <server>` for a remote server that needs a login. oi opens the browser (and prints the URL), then stores the tokens in your keychain and refreshes them as needed. Set `oauth.client_id` if the server doesn't support dynamic registration, and `OI_NO_BROWSER=1` to only print the URL.
+Run `oi mcp login <server>` for a remote server that needs a login. oi opens the browser (and prints the URL), validates RFC 9207 `iss` and PKCE S256, then stores the tokens in your keychain (bound to the authorization server's issuer) and refreshes them as needed.
+
+Client registration follows the MCP 2026-07-28 priority order:
+
+1. `oauth.client_id` (pre-registered client; set `oauth.issuer` to pin the expected authorization server)
+2. `oauth.client_metadata_url` (Client ID Metadata Document HTTPS URL, when advertised by the authorization server)
+3. Dynamic Client Registration (`application_type: "native"`)
+
+Set `OI_NO_BROWSER=1` to only print the URL. If a server asks for additional scopes at runtime (`HTTP 403 insufficient_scope`), run `oi mcp login <server> --scope "<scopes>"` to step up while keeping previously granted scopes.
 
 ## Commands
 
 ```
 oi mcp list                          servers, status and auth
-oi mcp login <server>                log in with OAuth
+oi mcp login <server> [--scope <s>]  log in with OAuth
 oi mcp logout <server>               forget stored tokens
 oi mcp resources [server]            list resources
 oi mcp read <server> <uri>           read a resource

@@ -1,18 +1,21 @@
-//! OAuth 2.1 for remote MCP servers (MCP authorization, 2025-06-18).
+//! OAuth 2.1 for remote MCP servers (MCP authorization, 2026-07-28 + legacy).
 //!
 //!  * Discovery: the 401's `WWW-Authenticate: Bearer resource_metadata=…`
 //!    (or /.well-known/oauth-protected-resource at the server's origin,
 //!    path-aware first) gives the protected-resource metadata (RFC 9728),
 //!    whose `authorization_servers[0]` gives the authorization-server
 //!    metadata (RFC 8414, falling back to OpenID discovery).
-//!  * Client: a configured `client_id`, else dynamic registration
-//!    (RFC 7591) as a public client.
-//!  * Authorization code + PKCE (S256) through a loopback redirect
-//!    (http://127.0.0.1:<port>/callback), with `state` and the RFC 8707
-//!    `resource` parameter. The browser flow runs only from `oi mcp login`.
+//!  * Client: a configured pre-registered `client_id`, else Client ID Metadata
+//!    Documents (`client_metadata_url` when `client_id_metadata_document_supported`
+//!    is advertised), else dynamic registration (RFC 7591, with
+//!    `application_type: "native"`) as a public client.
+//!  * Authorization code + PKCE (S256, verified via `code_challenge_methods_supported`)
+//!    through a loopback redirect (http://127.0.0.1:<port>/callback), with
+//!    `state`, RFC 9207 `iss` validation, and the RFC 8707 `resource` parameter.
+//!    The browser flow runs only from `oi mcp login`.
 //!  * Tokens and the client registration live in the OS keychain as item
-//!    `mcp-oauth:<server>`; sessions refresh them when they expire or a
-//!    server answers 401.
+//!    `mcp-oauth:<server>`, bound to their `issuer`; sessions refresh them
+//!    when they expire or a server answers 401 (unless the issuer changed).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -257,6 +260,10 @@ pub const Discovery = struct {
     scopes: []const u8 = "",
     /// token_endpoint_auth_methods_supported (may be .null).
     auth_methods: json.Value = .null,
+    /// RFC 9207: authorization_response_iss_parameter_supported.
+    iss_param_supported: bool = false,
+    /// Client ID Metadata Document support advertised by the AS.
+    cimd_supported: bool = false,
 };
 
 pub fn Outcome(comptime T: type) type {
@@ -270,8 +277,50 @@ fn getJson(k: *Kernel, a: Allocator, url: []const u8) ?json.Value {
     return if (v == .object) v else null;
 }
 
-fn sameUrl(x: []const u8, y: []const u8) bool {
-    return std.mem.eql(u8, std.mem.trimEnd(u8, x, "/"), std.mem.trimEnd(u8, y, "/"));
+/// True when `url` is a valid Client ID Metadata Document URL: https scheme,
+/// non-empty host, non-empty path component, and no fragment.
+pub fn isCimdUrl(url: []const u8) bool {
+    if (!std.ascii.startsWithIgnoreCase(url, "https://")) return false;
+    if (std.mem.findScalar(u8, url, '#') != null) return false;
+    const p = splitUrl(url) orelse return false;
+    // origin is "https://<host>"
+    if (p.origin.len <= "https://".len) return false;
+    return p.path.len > 0;
+}
+
+/// Space-separated union of `existing` and `added` scopes, preserving order
+/// without duplicates.
+pub fn unionScopes(a: Allocator, existing: []const u8, added: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var seen: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ existing, added }) |src| {
+        var it = std.mem.tokenizeAny(u8, src, " \t");
+        while (it.next()) |tok| {
+            const dup = for (seen.items) |s| {
+                if (std.mem.eql(u8, s, tok)) break true;
+            } else false;
+            if (dup) continue;
+            try seen.append(a, tok);
+            if (out.items.len > 0) try out.append(a, ' ');
+            try out.appendSlice(a, tok);
+        }
+    }
+    return out.items;
+}
+
+/// Validates RFC 9207 `iss` in an authorization response against `expected_issuer`.
+/// Applies exact RFC 3986 §6.2.1 byte comparison (no normalization).
+pub fn validateCallbackIssuer(expected_issuer: []const u8, iss_supported: bool, got_iss: []const u8) ?[]const u8 {
+    if (got_iss.len > 0) {
+        if (!std.mem.eql(u8, got_iss, expected_issuer)) {
+            return "the authorization response issuer (iss) did not match the expected authorization server (possible mix-up attack)";
+        }
+        return null;
+    }
+    if (iss_supported) {
+        return "the authorization response omitted the required iss parameter (RFC 9207)";
+    }
+    return null;
 }
 
 /// The canonical resource URI: lowercase scheme and host, no fragment.
@@ -280,6 +329,25 @@ pub fn canonicalResource(a: Allocator, url: []const u8) Allocator.Error![]const 
     const frag = std.mem.findScalar(u8, url, '#') orelse url.len;
     const lower = try std.ascii.allocLowerString(a, p.origin);
     return std.fmt.allocPrint(a, "{s}{s}", .{ lower, url[p.origin.len..frag] });
+}
+
+/// Queries Protected Resource Metadata to learn the server's current
+/// authorization server issuer (null if unavailable).
+pub fn discoverIssuer(k: *Kernel, a: Allocator, server_url: []const u8, www_authenticate: []const u8) ?[]const u8 {
+    var prm: ?json.Value = null;
+    const hinted = authParam(www_authenticate, "resource_metadata");
+    if (hinted.len > 0) prm = getJson(k, a, hinted);
+    if (prm == null) {
+        const urls = resourceMetadataUrls(a, server_url) catch return null;
+        for (urls) |u| {
+            prm = getJson(k, a, u) orelse continue;
+            break;
+        }
+    }
+    const m = prm orelse return null;
+    const servers = json.arr(m, "authorization_servers");
+    if (servers.len == 0) return null;
+    return json.asStr(servers[0]);
 }
 
 /// Finds the authorization server for an MCP server that answered 401.
@@ -324,20 +392,23 @@ pub fn discover(k: *Kernel, a: Allocator, server_url: []const u8, www_authentica
     }
     if (asm_) |m| {
         const iss = json.str(m, "issuer");
-        if (iss.len > 0 and !sameUrl(iss, d.issuer)) {
+        // RFC 8414 §3.3 / OIDC §4.3: metadata issuer must match the discovery issuer exactly
+        if (iss.len > 0 and !std.mem.eql(u8, iss, d.issuer)) {
             return .{ .err = std.fmt.allocPrint(a, "authorization server metadata names issuer {s}, expected {s}", .{ iss, d.issuer }) catch "issuer mismatch" };
         }
+        if (iss.len > 0) d.issuer = iss;
         d.authorization_endpoint = json.str(m, "authorization_endpoint");
         d.token_endpoint = json.str(m, "token_endpoint");
         d.registration_endpoint = json.str(m, "registration_endpoint");
         d.auth_methods = json.get(m, "token_endpoint_auth_methods_supported") orelse .null;
+        d.iss_param_supported = json.boolean(m, "authorization_response_iss_parameter_supported");
+        d.cimd_supported = json.boolean(m, "client_id_metadata_document_supported");
+        // MCP 2026-07-28: clients MUST verify PKCE support (S256) in AS metadata
         const methods = json.arr(m, "code_challenge_methods_supported");
-        if (methods.len > 0) {
-            const s256 = for (methods) |x| {
-                if (std.mem.eql(u8, json.asStr(x) orelse "", "S256")) break true;
-            } else false;
-            if (!s256) return .{ .err = "the authorization server does not support PKCE with S256" };
-        }
+        const s256 = for (methods) |x| {
+            if (std.mem.eql(u8, json.asStr(x) orelse "", "S256")) break true;
+        } else false;
+        if (!s256) return .{ .err = "the authorization server does not advertise PKCE S256 in code_challenge_methods_supported" };
         if (d.scopes.len == 0 and prm == null) {
             var scopes: std.ArrayList(u8) = .empty;
             for (json.arr(m, "scopes_supported")) |x| if (json.asStr(x)) |s| {
@@ -363,11 +434,13 @@ pub fn discover(k: *Kernel, a: Allocator, server_url: []const u8, www_authentica
 
 const Client = struct { id: []const u8, secret: []const u8 = "", auth_method: []const u8 = "none" };
 
-/// RFC 7591 dynamic registration as a public client.
+/// RFC 7591 dynamic registration as a native public client (SEP-837).
 fn register(k: *Kernel, a: Allocator, d: Discovery, redirect_uri: []const u8) Outcome(Client) {
-    if (d.registration_endpoint.len == 0) return .{ .err = "the authorization server does not support dynamic client registration; set \"oauth\": {\"client_id\": ...} in mcp.json" };
+    if (d.registration_endpoint.len == 0) {
+        return .{ .err = "the authorization server does not support dynamic client registration; set \"oauth\": {\"client_id\": ...} or {\"client_metadata_url\": ...} in mcp.json" };
+    }
     var body: std.ArrayList(u8) = .empty;
-    body.print(a, "{{\"client_name\":\"oi\",\"redirect_uris\":[{f}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"", .{json.fmtString(redirect_uri)}) catch return .{ .err = "out of memory" };
+    body.print(a, "{{\"client_name\":\"oi\",\"application_type\":\"native\",\"redirect_uris\":[{f}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"", .{json.fmtString(redirect_uri)}) catch return .{ .err = "out of memory" };
     if (d.scopes.len > 0) body.print(a, ",\"scope\":{f}", .{json.fmtString(d.scopes)}) catch return .{ .err = "out of memory" };
     body.append(a, '}') catch return .{ .err = "out of memory" };
     const r = mhttp.fetch(k, a, .{ .url = d.registration_endpoint, .body = body.items, .timeout_ms = token_timeout_ms });
@@ -435,8 +508,15 @@ pub const Target = struct {
     headers: []const mhttp.Header = &.{},
     client_id: []const u8 = "",
     client_secret: []const u8 = "",
+    /// HTTPS URL of a Client ID Metadata Document (used when the AS advertises
+    /// `client_id_metadata_document_supported: true`).
+    client_metadata_url: []const u8 = "",
+    /// Optional issuer expected for pre-registered credentials (SEP-2352).
+    issuer: []const u8 = "",
     /// Space-separated; overrides what discovery suggests.
     scopes: []const u8 = "",
+    /// Additional space-separated scopes to union in (step-up authorization).
+    extra_scopes: []const u8 = "",
     redirect_port: u16 = 0,
 };
 
@@ -444,20 +524,48 @@ pub const Target = struct {
 /// URL to `w` (flushed). Returns an error message or null.
 pub fn login(k: *Kernel, a: Allocator, t: Target, w: *Io.Writer) ?[]const u8 {
     const io = k.io;
-    // probe: a 401 carries the resource metadata hint
-    const probe = mhttp.fetch(k, a, .{
+    // probe: a 401 carries the resource metadata hint. Try modern 2026-07-28
+    // `server/discover` first; fall back to legacy `initialize` if a legacy
+    // server rejects the method before auth.
+    var probe_headers: std.ArrayList(mhttp.Header) = .empty;
+    probe_headers.appendSlice(a, t.headers) catch return "out of memory";
+    probe_headers.append(a, .{ .name = "mcp-protocol-version", .value = "2026-07-28" }) catch return "out of memory";
+    probe_headers.append(a, .{ .name = "mcp-method", .value = "server/discover" }) catch return "out of memory";
+    var probe = mhttp.fetch(k, a, .{
         .url = t.url,
-        .headers = t.headers,
+        .headers = probe_headers.items,
         .accept = "application/json, text/event-stream",
-        .body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"oi\",\"version\":\"login\"}}}",
+        .body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"oi\",\"version\":\"login\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
         .timeout_ms = metadata_timeout_ms,
     });
+    if (probe.net_err.len == 0 and probe.status != 401 and probe.www_authenticate.len == 0) {
+        probe = mhttp.fetch(k, a, .{
+            .url = t.url,
+            .headers = t.headers,
+            .accept = "application/json, text/event-stream",
+            .body = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"oi\",\"version\":\"login\"}}}",
+            .timeout_ms = metadata_timeout_ms,
+        });
+    }
     if (probe.net_err.len > 0) return std.fmt.allocPrint(a, "cannot reach {s}: {s}", .{ t.url, probe.net_err }) catch "cannot reach the server";
     var d = switch (discover(k, a, t.url, probe.www_authenticate)) {
         .ok => |x| x,
         .err => |e| return e,
     };
+    if (t.issuer.len > 0 and !std.mem.eql(u8, t.issuer, d.issuer)) {
+        return std.fmt.allocPrint(a, "authorization server issuer changed to {s}, expected {s}; update oauth.issuer before logging in", .{ d.issuer, t.issuer }) catch "issuer mismatch";
+    }
     if (t.scopes.len > 0) d.scopes = t.scopes;
+    if (t.extra_scopes.len > 0) {
+        // Step-up: union previously granted scopes (if same issuer) + discovered/configured + extra
+        var base = d.scopes;
+        if (load(a, io, t.name)) |prev| {
+            if (prev.scope.len > 0 and (prev.issuer.len == 0 or std.mem.eql(u8, prev.issuer, d.issuer))) {
+                base = unionScopes(a, prev.scope, base) catch return "out of memory";
+            }
+        }
+        d.scopes = unionScopes(a, base, t.extra_scopes) catch return "out of memory";
+    }
 
     const addr: Io.net.IpAddress = .{ .ip4 = .loopback(t.redirect_port) };
     var listener = addr.listen(io, .{ .reuse_address = true }) catch |e|
@@ -466,18 +574,31 @@ pub fn login(k: *Kernel, a: Allocator, t: Target, w: *Io.Writer) ?[]const u8 {
     const port = listener.socket.address.getPort();
     const redirect_uri = std.fmt.allocPrint(a, "http://127.0.0.1:{d}/callback", .{port}) catch return "out of memory";
 
+    // Registration priority per MCP 2026-07-28:
+    // 1. Pre-registered client_id
+    // 2. Client ID Metadata Document (when AS advertises client_id_metadata_document_supported)
+    // 3. Dynamic Client Registration (fallback)
     var tokens: Tokens = .{ .token_endpoint = d.token_endpoint, .issuer = d.issuer, .resource = d.resource, .scope = d.scopes };
     if (t.client_id.len > 0) {
         tokens.client_id = t.client_id;
         tokens.client_secret = t.client_secret;
         tokens.auth_method = configuredAuthMethod(d, t.client_secret.len > 0);
-    } else switch (register(k, a, d, redirect_uri)) {
-        .ok => |c| {
-            tokens.client_id = c.id;
-            tokens.client_secret = c.secret;
-            tokens.auth_method = c.auth_method;
-        },
-        .err => |e| return e,
+    } else if (t.client_metadata_url.len > 0 and d.cimd_supported) {
+        tokens.client_id = t.client_metadata_url;
+        tokens.auth_method = "none";
+    } else if (d.registration_endpoint.len > 0) {
+        switch (register(k, a, d, redirect_uri)) {
+            .ok => |c| {
+                tokens.client_id = c.id;
+                tokens.client_secret = c.secret;
+                tokens.auth_method = c.auth_method;
+            },
+            .err => |e| return e,
+        }
+    } else if (t.client_metadata_url.len > 0) {
+        return "the authorization server does not advertise client_id_metadata_document_supported or dynamic client registration; set \"oauth\": {\"client_id\": ...} in mcp.json";
+    } else {
+        return "the authorization server does not support dynamic client registration; set \"oauth\": {\"client_id\": ...} or {\"client_metadata_url\": ...} in mcp.json";
     }
 
     var vbuf: [43]u8 = undefined;
@@ -491,7 +612,7 @@ pub fn login(k: *Kernel, a: Allocator, t: Target, w: *Io.Writer) ?[]const u8 {
     w.flush() catch {};
     if (util.getenv(k.env, "OI_NO_BROWSER").len == 0) openBrowser(io, url);
 
-    const code = switch (awaitCallback(io, a, &listener, state, "/callback")) {
+    const code = switch (awaitCallbackWithIssuer(io, a, &listener, state, "/callback", d.issuer, d.iss_param_supported)) {
         .ok => |c| c,
         .err => |e| return e,
     };
@@ -519,10 +640,14 @@ pub fn openBrowser(io: Io, url: []const u8) void {
 /// Waits (at most five minutes) for the browser to arrive at `path` on
 /// `listener` with the authorization code for `state`.
 pub fn awaitCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8, path: []const u8) Outcome([]const u8) {
+    return awaitCallbackWithIssuer(io, a, listener, state, path, "", false);
+}
+
+pub fn awaitCallbackWithIssuer(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8, path: []const u8, expected_issuer: []const u8, iss_supported: bool) Outcome([]const u8) {
     const U = union(enum) { got: Outcome([]const u8), timer: Io.Cancelable!void };
     var buf: [2]U = undefined;
     var sel: Io.Select(U) = .init(io, &buf);
-    sel.concurrent(.got, acceptCallback, .{ io, a, listener, state, path }) catch return acceptCallback(io, a, listener, state, path);
+    sel.concurrent(.got, acceptCallback, .{ io, a, listener, state, path, expected_issuer, iss_supported }) catch return acceptCallback(io, a, listener, state, path, expected_issuer, iss_supported);
     sel.concurrent(.timer, Io.sleep, .{ io, Io.Duration.fromMilliseconds(callback_timeout_ms), .awake }) catch {};
     const first = sel.await() catch {
         sel.cancelDiscard();
@@ -535,7 +660,7 @@ pub fn awaitCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []co
     };
 }
 
-fn acceptCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8, want_path: []const u8) Outcome([]const u8) {
+fn acceptCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const u8, want_path: []const u8, expected_issuer: []const u8, iss_supported: bool) Outcome([]const u8) {
     while (true) {
         const stream = listener.accept(io) catch |e| switch (e) {
             error.Canceled => return .{ .err = "cancelled" },
@@ -557,6 +682,7 @@ fn acceptCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const
             continue;
         }
         const got_state = mhttp.queryValue(a, query, "state") catch "";
+        const got_iss = mhttp.queryValue(a, query, "iss") catch "";
         const err = mhttp.queryValue(a, query, "error") catch "";
         const code = mhttp.queryValue(a, query, "code") catch "";
         const html_ok = "<!doctype html><title>oi</title><p>oi is authorized. You can close this window.</p>\n";
@@ -565,6 +691,13 @@ fn acceptCallback(io: Io, a: Allocator, listener: *Io.net.Server, state: []const
         if (!std.mem.eql(u8, got_state, state)) {
             request.respond(html_bad, .{ .status = .bad_request, .keep_alive = false, .extra_headers = headers }) catch {};
             return .{ .err = "the authorization redirect carried the wrong state (possible CSRF); try again" };
+        }
+        // RFC 9207 §2.4: validate `iss` before acting on or displaying any error or code.
+        if (expected_issuer.len > 0) {
+            if (validateCallbackIssuer(expected_issuer, iss_supported, got_iss)) |msg| {
+                request.respond(html_bad, .{ .status = .bad_request, .keep_alive = false, .extra_headers = headers }) catch {};
+                return .{ .err = msg };
+            }
         }
         if (err.len > 0 or code.len == 0) {
             request.respond(html_bad, .{ .status = .bad_request, .keep_alive = false, .extra_headers = headers }) catch {};
@@ -639,4 +772,33 @@ test Tokens {
     try std.testing.expect(t.expired(4580));
     const mac = try json.parse(a, "{\"access_token\":\"x\",\"token_type\":\"mac\"}");
     try std.testing.expect(applyTokenResponse(&t, mac, 0) != null);
+}
+
+test "MCP 2026-07-28 OAuth helpers (CIMD, RFC 9207 iss, scope union)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Client ID Metadata Document URL validation
+    try std.testing.expect(isCimdUrl("https://app.example.com/oauth/client.json"));
+    try std.testing.expect(isCimdUrl("https://example.com/c"));
+    try std.testing.expect(!isCimdUrl("https://example.com"));
+    try std.testing.expect(!isCimdUrl("https://example.com/"));
+    try std.testing.expect(!isCimdUrl("http://app.example.com/client.json"));
+    try std.testing.expect(!isCimdUrl("https://app.example.com/client.json#frag"));
+    try std.testing.expect(!isCimdUrl("not-a-url"));
+
+    // RFC 9207 §2.4 exact issuer comparison (no normalization)
+    try std.testing.expect(validateCallbackIssuer("https://auth.example.com/as", true, "https://auth.example.com/as") == null);
+    try std.testing.expect(validateCallbackIssuer("https://auth.example.com/as", true, "") != null);
+    try std.testing.expect(validateCallbackIssuer("https://auth.example.com/as", false, "") == null);
+    try std.testing.expect(validateCallbackIssuer("https://auth.example.com/as", false, "https://evil.example.com/as") != null);
+    // Strict RFC 3986 §6.2.1: trailing slash or case differences must NOT match
+    try std.testing.expect(validateCallbackIssuer("https://auth.example.com/as", true, "https://auth.example.com/as/") != null);
+    try std.testing.expect(validateCallbackIssuer("https://auth.example.com/as", true, "https://AUTH.example.com/as") != null);
+
+    // Step-up scope union
+    try std.testing.expectEqualStrings("read write admin", try unionScopes(a, "read write", "write admin"));
+    try std.testing.expectEqualStrings("files:write", try unionScopes(a, "", "files:write"));
+    try std.testing.expectEqualStrings("a b", try unionScopes(a, "a b", ""));
 }

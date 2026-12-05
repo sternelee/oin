@@ -81,8 +81,10 @@ pub const Reply = struct {
     }
 };
 
-/// Runs one exchange, giving up after `req.timeout_ms`.
+/// Runs one exchange, giving up after `req.timeout_ms` (`<= 0` = no timeout,
+/// for long-lived streams such as `subscriptions/listen`).
 pub fn fetch(k: *Kernel, a: Allocator, req: Request) Reply {
+    if (req.timeout_ms <= 0) return exchange(k, a, req);
     const io = k.io;
     const U = union(enum) { http: Reply, timer: Io.Cancelable!void };
     var buf: [2]U = undefined;
@@ -177,7 +179,8 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
     const success = out.status >= 200 and out.status < 300;
     const streaming = success and req.events != null and std.ascii.startsWithIgnoreCase(out.content_type, "text/event-stream");
     var stream: StreamState = .{ .events = req.events orelse undefined };
-    var parser: sse.Parser = .init(a, .init(&stream, StreamState.onEvent));
+    var parser: sse.Parser = .init(k.gpa, .init(&stream, StreamState.onEvent));
+    defer parser.deinit();
     var raw: std.ArrayList(u8) = .empty;
     out.stream = streaming;
     while (!stream.stop) {
