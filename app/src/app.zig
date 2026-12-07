@@ -91,6 +91,45 @@ pub const Turn = struct {
     cost: f64 = 0,
 };
 
+/// A `/swarm` session: a temporary parallel conversation in the same
+/// working tree and branch. Several run at once; each keeps its own state
+/// and final report here, apart from the parent's `items`.
+pub const SwarmInfo = struct {
+    request_id: []const u8 = "",
+    /// The parent root session.
+    parent_id: []const u8 = "",
+    /// The child session id ("" until it starts).
+    id: []const u8 = "",
+    state: []const u8 = "queued",
+    description: []const u8 = "",
+    cwd: []const u8 = "",
+    report: []const u8 = "",
+    footer: []const u8 = "",
+    stop_reason: []const u8 = "",
+    err: []const u8 = "",
+    stopped: bool = false,
+    delivered: bool = false,
+    tokens_in: i64 = 0,
+    tokens_out: i64 = 0,
+    cost: f64 = 0,
+    /// The report is expanded in the conversation.
+    expanded: bool = false,
+};
+
+/// `/swarm` with its arguments: a task to start, or the listing/stop forms
+/// the terminal client has.
+pub const SwarmCommand = union(enum) {
+    start: []const u8,
+    status,
+    stop: []const u8,
+};
+
+pub const SwarmSend = struct {
+    sid: []const u8,
+    /// The command as typed, to put back in the composer when it fails.
+    raw: []const u8,
+};
+
 pub const Item = union(enum) {
     user: User,
     assistant: Assistant,
@@ -131,6 +170,26 @@ pub const App = struct {
     default_model: []const u8 = "",
     permissions: []Permission = &.{},
     current: Current = .{},
+    /// Swarm sessions of `current`, newest last. Kept beside `items` so a
+    /// history reload cannot drop a running swarm's state.
+    swarms: []SwarmInfo = &.{},
+    /// Every swarm in the daemon, for the sidebar's child rows. Kept apart
+    /// from `swarms` so opening a child (which clears the current list)
+    /// does not empty the sidebar.
+    sidebar_swarms: []SwarmInfo = &.{},
+    /// `/swarm` tasks typed before the conversation existed.
+    pending_swarms: std.ArrayList([]const u8) = .empty,
+    /// Swarm starts whose POST has not answered yet, in send order (the
+    /// client worker handles requests one at a time).
+    swarm_outbox: std.ArrayList(SwarmSend) = .empty,
+    swarm_epoch: u64 = 0,
+    swarm_poll_scheduled: bool = false,
+    swarm_status_hint: bool = false,
+    /// Non-empty while the conversation on screen is a swarm's child session:
+    /// the parent's id and title, and the task, for the header and Back.
+    swarm_view_parent: []const u8 = "",
+    swarm_view_parent_title: []const u8 = "",
+    swarm_view_label: []const u8 = "",
     chosen_model: []const u8 = "",
     composer: ui.TextBuffer = .{},
     search: ui.TextBuffer = .{},
@@ -165,6 +224,8 @@ pub const App = struct {
     commands_arena: std.heap.ArenaAllocator,
     session_arena: std.heap.ArenaAllocator,
     perm_arena: std.heap.ArenaAllocator,
+    swarm_arena: std.heap.ArenaAllocator,
+    sidebar_swarm_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: Allocator, io: Io, project_dir: []const u8, version: []const u8, demo: bool) !*App {
         const self = try gpa.create(App);
@@ -182,6 +243,8 @@ pub const App = struct {
             .commands_arena = .init(gpa),
             .session_arena = .init(gpa),
             .perm_arena = .init(gpa),
+            .swarm_arena = .init(gpa),
+            .sidebar_swarm_arena = .init(gpa),
         };
         self.version = try self.appA().dupe(u8, version);
         if (demo) {
@@ -196,12 +259,21 @@ pub const App = struct {
         self.search.deinit();
         self.model_search.deinit();
         self.queued.deinit(self.gpa);
+        for (self.pending_swarms.items) |t| self.gpa.free(t);
+        self.pending_swarms.deinit(self.gpa);
+        for (self.swarm_outbox.items) |s| {
+            self.gpa.free(s.sid);
+            self.gpa.free(s.raw);
+        }
+        self.swarm_outbox.deinit(self.gpa);
         self.app_arena.deinit();
         self.sessions_arena.deinit();
         self.models_arena.deinit();
         self.commands_arena.deinit();
         self.session_arena.deinit();
         self.perm_arena.deinit();
+        self.swarm_arena.deinit();
+        self.sidebar_swarm_arena.deinit();
         self.gpa.free(self.project_dir);
         self.gpa.destroy(self);
     }
@@ -244,6 +316,19 @@ pub const App = struct {
         self.session_arena = .init(self.gpa);
         self.current = .{};
     }
+    fn resetSwarms(self: *App) void {
+        self.swarm_arena.deinit();
+        self.swarm_arena = .init(self.gpa);
+        self.swarms = &.{};
+        // Answers to older queries must not repopulate this conversation.
+        self.swarm_epoch +%= 1;
+    }
+    fn swarmA(self: *App) Allocator {
+        return self.swarm_arena.allocator();
+    }
+    fn sidebarSwarmA(self: *App) Allocator {
+        return self.sidebar_swarm_arena.allocator();
+    }
 
     pub fn start(self: *App) void {
         self.refresh();
@@ -256,15 +341,18 @@ pub const App = struct {
         c.send(.models);
         c.send(.commands);
         c.send(.permissions);
+        c.send(.swarms_all);
     }
 
     pub fn newChat(self: *App) void {
         if (self.demo) {
+            self.leaveSwarmView();
             self.seedDemo() catch {};
             return;
         }
         const c = self.client orelse return;
         if (self.creating) return;
+        self.leaveSwarmView();
         self.creating = true;
         self.creating_cwd = self.dupApp(self.projectCwd());
         self.clearError();
@@ -280,6 +368,7 @@ pub const App = struct {
     pub fn selectSession(self: *App, id: []const u8) void {
         if (self.demo) return;
         if (self.client == null) return;
+        self.leaveSwarmView();
         if (self.current.id.len > 0 and std.mem.eql(u8, self.current.id, id) and self.current.loaded) return;
         var title: []const u8 = "";
         var cwd: []const u8 = self.project_dir;
@@ -292,6 +381,7 @@ pub const App = struct {
         }
         self.clearQueue();
         self.resetSession();
+        self.resetSwarms();
         self.current.id = self.dupSession(id);
         self.current.title = self.dupSession(title);
         self.current.cwd = self.dupSession(cwd);
@@ -299,14 +389,26 @@ pub const App = struct {
         self.current.loaded = false;
         self.chosen_model = "";
         self.setWindowTitle();
+        self.requestSwarms();
         self.requestSession(id);
     }
 
     pub fn submit(self: *App) void {
         const raw = std.mem.trim(u8, self.composer.text(), " \t\r\n");
         if (raw.len == 0) return;
+        if (self.viewingSwarm()) {
+            self.setError("This is a read-only view of a swarm session. Go back to the parent to send a prompt.");
+            return;
+        }
         if (self.demo) {
             self.setError("This is the demo view; run oi-app without --demo to talk to oi.");
+            return;
+        }
+        // `/swarm` is a client command, as in the terminal: it starts (or
+        // lists, or stops) background sessions instead of becoming a turn.
+        // It works while a turn or a prompt POST is in flight.
+        if (parseSwarmCommand(raw) != null) {
+            self.handleSwarm(raw);
             return;
         }
         if (self.current.loading) return;
@@ -341,6 +443,368 @@ pub const App = struct {
         }
         self.sendPrompt(raw);
         self.composer.clear();
+    }
+
+    // ---- swarms -----------------------------------------------------------------
+
+    /// `/swarm <task>`, `/swarm`/`/swarm status`, and `/swarm stop <id|all>`.
+    fn handleSwarm(self: *App, raw: []const u8) void {
+        // Copy first: `raw` points into the composer, which clears below.
+        const text = self.gpa.dupe(u8, raw) catch return;
+        defer self.gpa.free(text);
+        const cmd = parseSwarmCommand(text) orelse return;
+        self.composer.clear();
+        self.clearError();
+        switch (cmd) {
+            .start => |task| {
+                // A conversation is the swarm's parent. Hold the request
+                // while the app makes one, as a first prompt is held.
+                if (self.current.id.len == 0 or self.creating) {
+                    const copy = self.gpa.dupe(u8, text) catch {
+                        self.composer.set(text);
+                        self.setError("The swarm could not be queued.");
+                        return;
+                    };
+                    self.pending_swarms.append(self.gpa, copy) catch {
+                        self.gpa.free(copy);
+                        self.composer.set(text);
+                        self.setError("The swarm could not be queued.");
+                        return;
+                    };
+                    if (!self.creating) self.newChat();
+                    return;
+                }
+                self.sendSwarm(text, task);
+            },
+            .status => {
+                if (self.current.id.len == 0) {
+                    self.addNote("No swarm sessions in this conversation yet (use /swarm <task>).", .info);
+                    return;
+                }
+                self.swarm_status_hint = true;
+                self.requestSwarms();
+            },
+            .stop => |which| {
+                if (self.current.id.len == 0) return;
+                if (self.client) |c| c.send(.{ .swarm_stop = .{
+                    .sid = self.current.id,
+                    .id = if (std.mem.eql(u8, which, "all")) "" else which,
+                    .all = std.mem.eql(u8, which, "all"),
+                } });
+            },
+        }
+    }
+
+    fn sendSwarm(self: *App, raw: []const u8, task: []const u8) void {
+        const c = self.client orelse return;
+        const sid = self.gpa.dupe(u8, self.current.id) catch return;
+        const copy = self.gpa.dupe(u8, raw) catch {
+            self.gpa.free(sid);
+            return;
+        };
+        self.swarm_outbox.append(self.gpa, .{ .sid = sid, .raw = copy }) catch {
+            self.gpa.free(sid);
+            self.gpa.free(copy);
+            self.setError("The swarm could not be queued.");
+            return;
+        };
+        c.send(.{ .swarm = .{ .sid = self.current.id, .task = task } });
+    }
+
+    fn requestSwarms(self: *App) void {
+        const c = self.client orelse return;
+        if (self.current.id.len == 0) return;
+        c.send(.{ .swarms = .{ .id = self.current.id, .epoch = self.swarm_epoch } });
+    }
+
+    fn requestAllSwarms(self: *App) void {
+        const c = self.client orelse return;
+        c.send(.swarms_all);
+    }
+
+    /// Swarms that are queued or running. While this is above zero the app
+    /// polls for their state, so their reports appear without a reload.
+    pub fn activeSwarms(self: *const App) usize {
+        var n: usize = 0;
+        for (self.swarms) |s| {
+            if (std.mem.eql(u8, s.state, "running") or std.mem.eql(u8, s.state, "queued")) n += 1;
+        }
+        return n;
+    }
+
+    /// Any swarm in the daemon is queued or running (the sidebar's list).
+    pub fn anyActiveSwarms(self: *const App) usize {
+        var n = self.activeSwarms();
+        for (self.sidebar_swarms) |s| {
+            if (std.mem.eql(u8, s.state, "running") or std.mem.eql(u8, s.state, "queued")) n += 1;
+        }
+        return n;
+    }
+
+    /// The conversation on screen is a swarm's child session, not a root.
+    pub fn viewingSwarm(self: *const App) bool {
+        return self.swarm_view_parent.len > 0;
+    }
+
+    /// A sidebar row is selected when it is the conversation on screen, or
+    /// its parent while a swarm child is being read.
+    pub fn sessionSelected(self: *const App, id: []const u8) bool {
+        if (std.mem.eql(u8, id, self.current.id)) return true;
+        return self.viewingSwarm() and std.mem.eql(u8, id, self.swarm_view_parent);
+    }
+
+    fn leaveSwarmView(self: *App) void {
+        self.swarm_view_parent = "";
+        self.swarm_view_parent_title = "";
+        self.swarm_view_label = "";
+    }
+
+    /// Switches the conversation to a swarm's child session: its own live
+    /// stream (or its recorded history, once it finished), read-only, with
+    /// Back returning to the parent.
+    pub fn openSwarm(self: *App, s_in: SwarmInfo) void {
+        if (s_in.id.len == 0) return;
+        if (self.viewingSwarm() and std.mem.eql(u8, s_in.id, self.current.id)) return;
+        // Opening resets the swarm list, which owns `s_in`'s strings; copy
+        // the fields used below first.
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const s = cloneSwarm(scratch.allocator(), s_in);
+        self.show_models = false;
+        const parent_id = self.dupApp(if (self.viewingSwarm()) self.swarm_view_parent else self.current.id);
+        const parent_title = self.dupApp(if (self.viewingSwarm()) self.swarm_view_parent_title else self.currentTitle());
+        self.swarm_view_parent = parent_id;
+        self.swarm_view_parent_title = parent_title;
+        self.swarm_view_label = self.dupApp(s.description);
+
+        const cwd = if (s.cwd.len > 0) s.cwd else self.project_dir;
+        if (self.demo) {
+            self.resetSwarms();
+            self.resetSession();
+            self.current.id = self.dupSession(s.id);
+            self.current.title = self.dupSession(s.description);
+            self.current.cwd = self.dupSession(cwd);
+            self.current.running = std.mem.eql(u8, s.state, "running");
+            self.current.loaded = true;
+            const a = self.sessionA();
+            self.current.items.append(a, .{ .user = .{ .text = self.dupSession(s.description) } }) catch {};
+            const body = if (s.report.len > 0) s.report else "Working in the background. Its changes are live in the shared working tree.";
+            if (initText(a, body)) |text| {
+                self.current.items.append(a, .{ .assistant = .{
+                    .text = text,
+                    .open = self.current.running,
+                } }) catch {};
+            } else |_| {}
+            if (s.state.len > 0 and !std.mem.eql(u8, s.state, "running") and !std.mem.eql(u8, s.state, "queued")) {
+                self.current.items.append(a, .{ .turn = .{
+                    .stop = self.dupSession(if (s.stopped) "stopped" else s.stop_reason),
+                    .tokens_in = s.tokens_in,
+                    .tokens_out = s.tokens_out,
+                    .cost = s.cost,
+                } }) catch {};
+            }
+            self.setWindowTitle();
+            return;
+        }
+
+        self.clearQueue();
+        self.resetSession();
+        self.resetSwarms();
+        self.current.id = self.dupSession(s.id);
+        self.current.title = self.dupSession(s.description);
+        self.current.cwd = self.dupSession(cwd);
+        self.current.running = std.mem.eql(u8, s.state, "running");
+        self.current.loading = true;
+        self.current.loaded = false;
+        self.chosen_model = "";
+        self.setWindowTitle();
+        self.requestSession(s.id);
+    }
+
+    pub fn backToParent(self: *App) void {
+        if (!self.viewingSwarm()) return;
+        if (self.demo) {
+            self.leaveSwarmView();
+            self.seedDemo() catch {};
+            self.composer.focus();
+            return;
+        }
+        self.selectSession(self.swarm_view_parent);
+        self.composer.focus();
+    }
+
+    pub fn stopSwarm(self: *App, s: SwarmInfo) void {
+        if (self.current.id.len == 0) return;
+        // A queued request has no child session yet; its request id works.
+        const which = if (s.id.len > 0) s.id else s.request_id;
+        if (self.client) |c| c.send(.{ .swarm_stop = .{ .sid = self.current.id, .id = which, .all = false } });
+    }
+
+    pub fn stopAllSwarms(self: *App) void {
+        if (self.current.id.len == 0) return;
+        if (self.client) |c| c.send(.{ .swarm_stop = .{ .sid = self.current.id, .id = "", .all = true } });
+    }
+
+    fn addNote(self: *App, text: []const u8, tone: NoteTone) void {
+        self.current.items.append(self.sessionA(), .{ .note = .{ .text = self.dupSession(text), .tone = tone } }) catch {};
+    }
+
+    fn onSwarm(self: *App, msg: client_mod.Message) void {
+        if (self.swarm_outbox.items.len == 0) return;
+        const sent = self.swarm_outbox.orderedRemove(0);
+        defer {
+            self.gpa.free(sent.sid);
+            self.gpa.free(sent.raw);
+        }
+        if (msg.status >= 200 and msg.status < 300) {
+            if (std.mem.eql(u8, sent.sid, self.current.id)) self.applySwarms(msg.body);
+            // Its row under the parent in the sidebar comes from the
+            // daemon-wide list.
+            self.requestAllSwarms();
+            return;
+        }
+        if (!std.mem.eql(u8, sent.sid, self.current.id)) return;
+        if (self.composer.text().len == 0) self.composer.set(sent.raw);
+        if (msg.status == 404) {
+            // An older `oi serve` (reused on 4096, or --oi points at one)
+            // has no swarm routes yet.
+            self.setError("This oi serve has no swarm support; update oi, or pass --oi to a newer build.");
+        } else if (msg.status >= 400) {
+            self.setStatusError(msg, "The swarm could not start");
+        } else {
+            self.setError("The swarm could not start; is oi serve running?");
+        }
+    }
+
+    fn onSwarms(self: *App, msg: client_mod.Message) void {
+        if (msg.epoch != self.swarm_epoch) return;
+        if (msg.status != 200) {
+            if (msg.status >= 400) self.setStatusError(msg, "Could not load swarm sessions");
+            return;
+        }
+        self.applySwarms(msg.body);
+        if (self.swarm_status_hint) {
+            self.swarm_status_hint = false;
+            if (self.swarms.len == 0) self.addNote("No swarm sessions in this conversation yet (use /swarm <task>).", .info);
+        }
+        self.scheduleSwarmPoll();
+    }
+
+    fn onSwarmStop(self: *App, msg: client_mod.Message) void {
+        if (msg.status < 200 or msg.status >= 300) {
+            if (msg.status >= 400) {
+                self.setStatusError(msg, "The swarm could not be stopped");
+            } else {
+                self.setError("The swarm could not be stopped; is oi serve running?");
+            }
+            return;
+        }
+        var buf: [96]u8 = undefined;
+        const n = blk: {
+            const parsed = std.json.parseFromSlice(Value, self.gpa, msg.body, .{}) catch break :blk 0;
+            defer parsed.deinit();
+            break :blk jsonx.int(parsed.value, "stopped");
+        };
+        const text = if (n == 0)
+            "No matching swarm sessions."
+        else
+            std.fmt.bufPrint(&buf, "Stopping {d} swarm session{s}.", .{ n, if (n == 1) "" else "s" }) catch "Stopping swarm sessions.";
+        self.addNote(text, .info);
+        self.requestSwarms();
+        self.requestAllSwarms();
+    }
+
+    /// Replaces the swarm list, keeping each card's expansion. A report that
+    /// just arrived opens once so its reply is visible as it lands.
+    pub fn applySwarms(self: *App, body: []const u8) void {
+        const parsed = std.json.parseFromSlice(Value, self.gpa, body, .{}) catch return;
+        defer parsed.deinit();
+        const v = parsed.value;
+        if (jsonx.get(v, "swarms") == null and jsonx.get(v, "queued") == null) return;
+
+        const Keep = struct { request_id: []u8, expanded: bool, had_report: bool };
+        var keep: std.ArrayList(Keep) = .empty;
+        defer {
+            for (keep.items) |k| self.gpa.free(k.request_id);
+            keep.deinit(self.gpa);
+        }
+        for (self.swarms) |s| {
+            const rid = self.gpa.dupe(u8, s.request_id) catch continue;
+            keep.append(self.gpa, .{ .request_id = rid, .expanded = s.expanded, .had_report = s.report.len > 0 }) catch self.gpa.free(rid);
+        }
+
+        self.swarm_arena.deinit();
+        self.swarm_arena = .init(self.gpa);
+        const a = self.swarmA();
+        var out: std.ArrayList(SwarmInfo) = .empty;
+        for (jsonx.array(v, "swarms")) |e| {
+            var info = swarmFromJson(a, e);
+            var known = false;
+            for (keep.items) |k| {
+                if (!std.mem.eql(u8, k.request_id, info.request_id)) continue;
+                known = true;
+                info.expanded = k.expanded or (!k.had_report and info.report.len > 0);
+            }
+            // A report seen for the first time (on a fresh list or a start)
+            // opens, so the reply is visible where it lands.
+            if (!known and info.report.len > 0) info.expanded = true;
+            out.append(a, info) catch break;
+        }
+        for (jsonx.array(v, "queued")) |q| {
+            out.append(a, queuedSwarmFromJson(a, q)) catch break;
+        }
+        self.swarms = out.items;
+    }
+
+    fn onAllSwarms(self: *App, msg: client_mod.Message) void {
+        if (msg.status != 200) {
+            // A daemon from before swarm support has no /swarms: the app
+            // still works, without sidebar rows.
+            if (msg.status >= 400 and msg.status != 404) self.setStatusError(msg, "Could not load swarm sessions");
+            return;
+        }
+        self.applyAllSwarms(msg.body);
+        self.scheduleSwarmPoll();
+    }
+
+    /// Every swarm in the daemon, for the sidebar's rows under a parent.
+    pub fn applyAllSwarms(self: *App, body: []const u8) void {
+        const parsed = std.json.parseFromSlice(Value, self.gpa, body, .{}) catch return;
+        defer parsed.deinit();
+        const v = parsed.value;
+        if (jsonx.get(v, "swarms") == null and jsonx.get(v, "queued") == null) return;
+        self.sidebar_swarm_arena.deinit();
+        self.sidebar_swarm_arena = .init(self.gpa);
+        const a = self.sidebarSwarmA();
+        var out: std.ArrayList(SwarmInfo) = .empty;
+        for (jsonx.array(v, "swarms")) |e| {
+            out.append(a, swarmFromJson(a, e)) catch break;
+        }
+        for (jsonx.array(v, "queued")) |q| {
+            out.append(a, queuedSwarmFromJson(a, q)) catch break;
+        }
+        self.sidebar_swarms = out.items;
+    }
+
+    fn scheduleSwarmPoll(self: *App) void {
+        if (self.swarm_poll_scheduled or self.window == null) return;
+        if (self.anyActiveSwarms() == 0) return;
+        self.swarm_poll_scheduled = true;
+        nanoui.App.after(1200, self, swarmPoll);
+    }
+
+    fn swarmPoll(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(ctx orelse return));
+        self.swarm_poll_scheduled = false;
+        if (self.window == null) return;
+        if (self.anyActiveSwarms() == 0) return;
+        const c = self.client orelse return;
+        if (!self.viewingSwarm() and self.current.id.len > 0) {
+            c.send(.{ .swarms = .{ .id = self.current.id, .epoch = self.swarm_epoch } });
+        }
+        c.send(.swarms_all);
+        // The answers schedule the next tick only while a swarm still runs.
+        self.scheduleSwarmPoll();
     }
 
     /// Sends the oldest queued prompt once the session is free. Called after
@@ -428,6 +892,10 @@ pub const App = struct {
     }
 
     pub fn currentTitle(self: *const App) []const u8 {
+        if (self.viewingSwarm()) {
+            if (self.swarm_view_label.len > 0) return self.swarm_view_label;
+            return "Swarm session";
+        }
         if (self.current.title.len > 0) return self.current.title;
         if (self.current.id.len > 0) return "New conversation";
         return "oi";
@@ -484,6 +952,7 @@ pub const App = struct {
 
     /// The composer is showing the slash-command menu for the word after `/`.
     pub fn slashOpen(self: *App) bool {
+        if (self.viewingSwarm()) return false;
         const raw = self.composer.text();
         if (raw.len != self.slash_text_len) {
             self.slash_text_len = raw.len;
@@ -584,6 +1053,10 @@ pub const App = struct {
             .session => self.onSession(msg),
             .create => self.onCreate(msg),
             .prompt => self.onPrompt(msg),
+            .swarm => self.onSwarm(msg),
+            .swarms => self.onSwarms(msg),
+            .swarms_all => self.onAllSwarms(msg),
+            .swarm_stop => self.onSwarmStop(msg),
             .cancel => self.onCancel(msg),
             .answer => if (msg.status >= 400) {
                 self.setStatusError(msg, "The approval could not be recorded");
@@ -622,8 +1095,10 @@ pub const App = struct {
             c.send(.models);
             c.send(.commands);
             c.send(.permissions);
+            c.send(.swarms_all);
         }
         if (self.current.id.len > 0 and self.current.loaded) {
+            self.requestSwarms();
             self.requestSession(self.current.id);
         }
     }
@@ -694,11 +1169,19 @@ pub const App = struct {
         const a = self.commands_arena.allocator();
         var out: std.ArrayList(CommandInfo) = .empty;
         for (list) |v| {
+            const name = jsonx.str(v, "name");
+            // `/swarm` is a client command, as in the terminal; it is not a
+            // prompt template and is always shown with this description.
+            if (std.mem.eql(u8, name, "swarm")) continue;
             out.append(a, .{
-                .name = dup(a, jsonx.str(v, "name")),
+                .name = dup(a, name),
                 .description = dup(a, jsonx.str(v, "description")),
             }) catch break;
         }
+        out.append(a, .{
+            .name = "swarm",
+            .description = "Start a temporary parallel session here, list them, or stop one",
+        }) catch {};
         self.commands = out.items;
     }
 
@@ -721,11 +1204,13 @@ pub const App = struct {
         defer self.creating_cwd = "";
         if (msg.status < 200 or msg.status >= 300) {
             self.restorePendingText();
+            self.restorePendingSwarms();
             self.setStatusError(msg, "Could not create a session");
             return;
         }
         const parsed = std.json.parseFromSlice(Value, self.gpa, msg.body, .{}) catch {
             self.restorePendingText();
+            self.restorePendingSwarms();
             self.setError("oi created a session but the app could not read its id.");
             return;
         };
@@ -733,11 +1218,13 @@ pub const App = struct {
         const id = jsonx.str(parsed.value, "id");
         if (id.len == 0) {
             self.restorePendingText();
+            self.restorePendingSwarms();
             self.setError("oi created a session without an id.");
             return;
         }
         self.clearQueue();
         self.resetSession();
+        self.resetSwarms();
         self.current.id = self.dupSession(id);
         self.current.title = "";
         self.current.cwd = self.dupSession(self.creating_cwd);
@@ -752,6 +1239,31 @@ pub const App = struct {
             self.pending_text = "";
             self.sendPrompt(text);
         }
+        // `/swarm` requests typed before the session existed start now.
+        while (self.pending_swarms.items.len > 0) {
+            const raw = self.pending_swarms.orderedRemove(0);
+            defer self.gpa.free(raw);
+            if (parseSwarmCommand(raw)) |cmd| switch (cmd) {
+                .start => |task| self.sendSwarm(raw, task),
+                else => {},
+            };
+        }
+    }
+
+    fn restorePendingSwarms(self: *App) void {
+        if (self.pending_swarms.items.len == 0) return;
+        if (self.composer.text().len > 0) _ = self.composer.insert(self.composer.text().len, "\n");
+        for (self.pending_swarms.items) |raw| {
+            _ = self.composer.insert(self.composer.text().len, raw);
+            _ = self.composer.insert(self.composer.text().len, "\n");
+            self.gpa.free(raw);
+        }
+        self.pending_swarms.clearRetainingCapacity();
+        if (self.composer.text().len > 0) {
+            const end = self.composer.text().len;
+            self.composer.remove(end - 1, end);
+        }
+        self.composer.focus();
     }
 
     fn restorePendingText(self: *App) void {
@@ -841,6 +1353,7 @@ pub const App = struct {
             // Leaving the UI stuck on "working" is worse than clearing it.
             self.current.running = false;
             self.setError("No turn is running on this session.");
+            if (self.viewingSwarm()) self.requestSession(self.current.id);
             if (self.client) |c| c.send(.sessions);
             return;
         }
@@ -865,6 +1378,12 @@ pub const App = struct {
         const root = if (jsonx.str(v, "root_session_id").len > 0) jsonx.str(v, "root_session_id") else sid;
         const parent = jsonx.str(v, "parent_session_id");
         const text = jsonx.str(v, "text");
+        const agent = jsonx.str(v, "agent");
+
+        // A swarm started or ended in this daemon (also from another
+        // client): refresh the sidebar's rows under its parent.
+        if ((std.mem.eql(u8, kind, "agent_start") or std.mem.eql(u8, kind, "agent_end")) and
+            std.mem.eql(u8, agent, "swarm")) self.requestAllSwarms();
 
         if (std.mem.eql(u8, kind, "notice")) {
             if (parsePermissionValue(self.sessionA(), v)) |p| {
@@ -887,6 +1406,9 @@ pub const App = struct {
             if (std.mem.eql(u8, sid, self.current.id)) {
                 self.current.running = false;
                 self.liveTurnEnd(v);
+                // Fetch the swarm list first, so a swarm's report arriving
+                // with this reload is recognized as a card, not a duplicate.
+                self.requestSwarms();
                 if (self.client) |c| {
                     c.send(.sessions);
                     self.requestSession(sid);
@@ -895,6 +1417,21 @@ pub const App = struct {
                 if (self.client) |c| c.send(.sessions);
             }
             return;
+        }
+
+        // A viewed swarm child emits agent_start/agent_end instead of
+        // turn_start/turn_end. Its history is reloaded at the end so the
+        // final report and tool results are complete.
+        if (self.viewingSwarm() and std.mem.eql(u8, sid, self.current.id)) {
+            if (std.mem.eql(u8, kind, "agent_start")) {
+                self.current.running = true;
+                return;
+            }
+            if (std.mem.eql(u8, kind, "agent_end")) {
+                self.current.running = false;
+                if (self.client != null) self.requestSession(sid);
+                return;
+            }
         }
 
         if (self.current.id.len == 0) return;
@@ -990,6 +1527,9 @@ pub const App = struct {
 
     fn onTitle(self: *App, sid: []const u8, title: []const u8) void {
         if (title.len == 0) return;
+        if (self.viewingSwarm() and std.mem.eql(u8, sid, self.swarm_view_parent)) {
+            self.swarm_view_parent_title = self.dupApp(title);
+        }
         if (std.mem.eql(u8, sid, self.current.id)) {
             self.current.title = self.dupSession(title);
             self.setWindowTitle();
@@ -1145,6 +1685,28 @@ pub const App = struct {
             } else if (std.mem.eql(u8, kind, "compaction")) {
                 self.current.items.append(a, .{ .note = .{ .text = "Earlier messages were summarized to free up context.", .tone = .info } }) catch {};
             } else if (std.mem.eql(u8, kind, "agent_report")) {
+                // A live swarm's report is kept in its own card, which the
+                // swarm list owns and updates as it runs. A swarm from an
+                // earlier process has no card, so its report stays a note.
+                if (std.mem.eql(u8, jsonx.str(payload, "agent"), "swarm")) {
+                    const agent_id = jsonx.str(payload, "agent_id");
+                    var live = false;
+                    for (self.swarms) |s| {
+                        if (s.id.len > 0 and std.mem.eql(u8, s.id, agent_id)) {
+                            live = true;
+                            break;
+                        }
+                    }
+                    if (live) continue;
+                    const report = jsonx.stripTaint(jsonx.str(payload, "report"));
+                    const desc = jsonx.str(payload, "description");
+                    const summary = if (desc.len > 0)
+                        std.fmt.allocPrint(a, "Swarm finished · {s}: {s}", .{ desc, jsonx.firstLine(report, 200) }) catch report
+                    else
+                        std.fmt.allocPrint(a, "Swarm finished: {s}", .{jsonx.firstLine(report, 200)}) catch report;
+                    self.current.items.append(a, .{ .note = .{ .text = dup(a, summary), .tone = .info } }) catch {};
+                    continue;
+                }
                 const report = jsonx.stripTaint(jsonx.str(payload, "report"));
                 self.current.items.append(a, .{ .note = .{
                     .text = dup(a, std.fmt.allocPrint(a, "Background agent finished: {s}", .{jsonx.firstLine(report, 240)}) catch report),
@@ -1188,6 +1750,7 @@ pub const App = struct {
         self.resetCommands();
         self.resetPermissions();
         self.resetSession();
+        self.resetSwarms();
         const a = self.appA();
         const website = try std.fmt.allocPrint(a, "{s}/website", .{self.project_dir});
         self.sessions = try a.alloc(SessionInfo, 3);
@@ -1253,6 +1816,15 @@ pub const App = struct {
             ),
         } });
         try self.current.items.append(sa, .{ .turn = .{ .stop = "end_turn", .tokens_in = 18432, .tokens_out = 912, .cost = 0.42 } });
+        // Two swarms: a finished one with its report, and one still running.
+        const demo_swarms =
+            \\{"swarms":[
+            \\{"id":"s_demo_swarm_a","request_id":"q_demo_a","parent_session_id":"s_demo_native","state":"done","description":"Review the conflict resolver in src/subagent.zig","report":"The resolver runs one per file, cancels a writer that arrives while it owns the path, and leaves conflict markers in place when it cannot merge.\n\nNo changes were needed.","footer":"1.8k in · 420 out","stop_reason":"end_turn","delivered":true,"tokens_in":1840,"tokens_out":420,"cost_usd":0.08},
+            \\{"id":"s_demo_swarm_b","request_id":"q_demo_b","parent_session_id":"s_demo_native","state":"running","description":"Add an HTTP route for swarm sessions"}
+            \\],"queued":[]}
+        ;
+        self.applySwarms(demo_swarms);
+        self.applyAllSwarms(demo_swarms);
         self.setWindowTitle();
     }
 };
@@ -1261,6 +1833,24 @@ fn commandMatches(name: []const u8, query: []const u8) bool {
     if (query.len == 0) return true;
     if (name.len < query.len) return false;
     return std.ascii.startsWithIgnoreCase(name, query) or containsIgnoreCase(name, query);
+}
+
+/// `/swarm` is handled by the client, as `/swarm` is in the terminal: a
+/// task starts a parallel session, no argument lists this session's swarms,
+/// and `stop <id|all>` cancels them. A word that merely starts with
+/// "/swarm" (such as "/swarmy") is an ordinary prompt.
+pub fn parseSwarmCommand(text: []const u8) ?SwarmCommand {
+    const prefix = "/swarm";
+    if (!std.mem.startsWith(u8, text, prefix)) return null;
+    if (text.len > prefix.len and !std.ascii.isWhitespace(text[prefix.len])) return null;
+    const rest = std.mem.trim(u8, text[prefix.len..], " \t\r\n");
+    if (rest.len == 0 or std.mem.eql(u8, rest, "status")) return .status;
+    if (std.mem.eql(u8, rest, "stop")) return .{ .stop = "all" };
+    if (std.mem.startsWith(u8, rest, "stop ")) {
+        const which = std.mem.trim(u8, rest[5..], " \t\r\n");
+        return .{ .stop = if (which.len > 0) which else "all" };
+    }
+    return .{ .start = rest };
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -1281,6 +1871,60 @@ fn initText(a: Allocator, text: []const u8) !std.ArrayList(u8) {
 
 fn dup(a: Allocator, s: []const u8) []const u8 {
     return a.dupe(u8, s) catch "";
+}
+
+fn cloneSwarm(a: Allocator, s: SwarmInfo) SwarmInfo {
+    return .{
+        .request_id = dup(a, s.request_id),
+        .parent_id = dup(a, s.parent_id),
+        .id = dup(a, s.id),
+        .state = dup(a, s.state),
+        .description = dup(a, s.description),
+        .cwd = dup(a, s.cwd),
+        .report = dup(a, s.report),
+        .footer = dup(a, s.footer),
+        .stop_reason = dup(a, s.stop_reason),
+        .err = dup(a, s.err),
+        .stopped = s.stopped,
+        .delivered = s.delivered,
+        .tokens_in = s.tokens_in,
+        .tokens_out = s.tokens_out,
+        .cost = s.cost,
+        .expanded = s.expanded,
+    };
+}
+
+/// One entry of `swarms` (`/swarms` and `/session/{id}/swarms`).
+fn swarmFromJson(a: Allocator, e: Value) SwarmInfo {
+    var info = SwarmInfo{
+        .request_id = dup(a, jsonx.str(e, "request_id")),
+        .parent_id = dup(a, jsonx.str(e, "parent_session_id")),
+        .id = dup(a, jsonx.str(e, "id")),
+        .state = dup(a, jsonx.str(e, "state")),
+        .description = dup(a, jsonx.str(e, "description")),
+        .cwd = dup(a, jsonx.str(e, "cwd")),
+        .report = dup(a, jsonx.stripTaint(jsonx.str(e, "report"))),
+        .footer = dup(a, jsonx.str(e, "footer")),
+        .stop_reason = dup(a, jsonx.str(e, "stop_reason")),
+        .err = dup(a, jsonx.str(e, "err")),
+        .stopped = jsonx.boolean(e, "stopped"),
+        .delivered = jsonx.boolean(e, "delivered"),
+        .tokens_in = jsonx.int(e, "tokens_in"),
+        .tokens_out = jsonx.int(e, "tokens_out"),
+        .cost = jsonx.float(e, "cost_usd"),
+    };
+    if (info.state.len == 0) info.state = "running";
+    return info;
+}
+
+/// One entry of `queued`: a request the sub-agent limit is still holding.
+fn queuedSwarmFromJson(a: Allocator, q: Value) SwarmInfo {
+    return .{
+        .request_id = dup(a, jsonx.str(q, "request_id")),
+        .parent_id = dup(a, jsonx.str(q, "parent_session_id")),
+        .state = "queued",
+        .description = dup(a, jsonx.str(q, "description")),
+    };
 }
 
 fn appendCapped(a: Allocator, out: *std.ArrayList(u8), text: []const u8, cap: usize) void {
@@ -1536,6 +2180,26 @@ test "a draft waits while a prompt is in flight" {
     a.submit();
     try std.testing.expectEqualStrings("draft", a.composer.text());
     try std.testing.expectEqual(@as(usize, 0), a.queuedCount());
+    try std.testing.expectEqual(@as(usize, 0), a.current.items.items.len);
+}
+
+test "a swarm report without a live card stays in history" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-review", "dev", false);
+    defer a.deinit();
+    const doc =
+        \\{"id":"s1","title":"t","cwd":"/tmp","running":false,"path":[{"kind":"agent_report","payload":{"agent_id":"s_x","agent":"swarm","description":"fix it","report":"done well","status":"end_turn","footer":"","usage":{}}}]}
+    ;
+    var parsed = try std.json.parseFromSlice(Value, std.testing.allocator, doc, .{});
+    defer parsed.deinit();
+    a.buildHistory(parsed.value);
+    try std.testing.expectEqual(@as(usize, 1), a.current.items.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, a.current.items.items[0].note.text, "Swarm finished") != null);
+    // Once the live list has the swarm, its card owns the report.
+    a.resetSession();
+    a.applySwarms(
+        \\{"swarms":[{"id":"s_x","request_id":"q_x","state":"done","description":"fix it","report":"done well"}],"queued":[]}
+    );
+    a.buildHistory(parsed.value);
     try std.testing.expectEqual(@as(usize, 0), a.current.items.items.len);
 }
 

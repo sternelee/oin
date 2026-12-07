@@ -9,6 +9,8 @@ const Tool = @import("app.zig").Tool;
 const SessionInfo = @import("app.zig").SessionInfo;
 const ModelInfo = @import("app.zig").ModelInfo;
 const Permission = @import("app.zig").Permission;
+const SwarmInfo = @import("app.zig").SwarmInfo;
+const jsonx = @import("jsonx.zig");
 
 const Color = ui.Color;
 
@@ -113,6 +115,9 @@ fn shortcuts(a: *App, c: *ui.Context) void {
     } else if (s.cmd and s.key == '\\') {
         a.show_sidebar = !a.show_sidebar;
         c.changed = true;
+    } else if (s.cmd and s.key == '[') {
+        if (a.viewingSwarm()) a.backToParent();
+        c.changed = true;
     } else if (s.key == ui.Shortcut.escape) {
         if (a.show_models) a.composer.focus();
         a.show_models = false;
@@ -165,6 +170,7 @@ fn sidebar(a: *App, c: *ui.Context) void {
                     for (a.sessions) |other| {
                         if (!sameDirectory(other.cwd, s.cwd) or !sessionMatches(other, query)) continue;
                         sessionRow(a, c, other);
+                        swarmChildRows(a, c, other.id);
                     }
                 }
                 groups += 1;
@@ -239,7 +245,7 @@ fn directoryHeader(a: *App, c: *ui.Context, path: []const u8, count: usize) void
 
 fn sessionRow(a: *App, c: *ui.Context, s: SessionInfo) void {
     const look = a.look;
-    const selected = std.mem.eql(u8, s.id, a.current.id);
+    const selected = a.sessionSelected(s.id);
     const row = ui.div(c).wFull().column().p(8).rounded(8).bg(if (selected) look.selected else look.sidebar).hover(look.hover).control();
     defer row.end();
     if (row.clicked()) a.selectSession(s.id);
@@ -265,6 +271,50 @@ fn sessionRow(a: *App, c: *ui.Context, s: SessionInfo) void {
     if (s.running) {
         ui.text(c, "· working", .{ .size = 10, .color = look.warning });
     }
+}
+
+/// A parent's swarm child sessions, indented beneath its row. They come
+/// from the daemon-wide list, so every conversation's swarms show up,
+/// not only the selected one.
+fn swarmChildRows(a: *App, c: *ui.Context, parent_id: []const u8) void {
+    for (a.sidebar_swarms) |*s| {
+        if (!std.mem.eql(u8, s.parent_id, parent_id)) continue;
+        swarmChildRow(a, c, s);
+    }
+}
+
+fn swarmChildRow(a: *App, c: *ui.Context, s: *SwarmInfo) void {
+    const look = a.look;
+    const openable = s.id.len > 0;
+    const selected = openable and a.viewingSwarm() and std.mem.eql(u8, a.current.id, s.id);
+    const running = std.mem.eql(u8, s.state, "running");
+    const queued = std.mem.eql(u8, s.state, "queued");
+    const failed = std.mem.eql(u8, s.state, "failed");
+    const dot = if (queued) look.theme.muted else if (running) look.warning else if (failed) look.danger else if (s.stopped) look.warning else look.success;
+
+    const row = ui.div(c).row().wFull().h(26).pl(10).pr(8).gap(6).itemsCenter().rounded(6).bg(if (selected) look.selected else look.sidebar).hover(look.hover);
+    if (openable) _ = row.control();
+    defer row.end();
+    if (openable) c.addA11y(row.index, .button, "swarm session", s.description, selected, true);
+    ui.icon(c, "person.2", .{ .size = 8.5, .color = if (selected) look.theme.accent else look.theme.muted });
+    ui.text(c, "swarm", .{ .size = 9, .weight = .semibold, .color = if (selected) look.theme.accent else look.theme.muted });
+    {
+        const label = ui.div(c).row().grow();
+        defer label.end();
+        ui.text(c, if (s.description.len > 0) s.description else s.id, .{
+            .size = 10.5,
+            .weight = if (selected) .medium else .regular,
+            .color = if (queued) look.theme.muted else look.theme.text,
+            .truncate = .ellipsis,
+            .max_lines = 1,
+        });
+    }
+    if (queued) {
+        ui.text(c, "queued", .{ .size = 8.5, .color = look.theme.muted });
+    } else {
+        _ = ui.div(c).size(5, 5).roundedFull().bg(dot).end();
+    }
+    if (openable and row.clicked()) a.openSwarm(s.*);
 }
 
 fn footer(a: *App, c: *ui.Context) void {
@@ -311,10 +361,34 @@ fn header(a: *App, c: *ui.Context) void {
     const look = a.look;
     const row = ui.div(c).row().wFull().h(56).px(22).gap(12).itemsCenter();
     defer row.end();
+    if (a.viewingSwarm()) {
+        // A child session is read-only; the way out is always visible.
+        const back = ui.div(c).row().h(28).maxW(190).px(8).gap(5).itemsCenter().rounded(7).bg(look.raised).border(look.line).hover(look.hover).control();
+        defer back.end();
+        c.addA11y(back.index, .button, "Back to the parent conversation", "", false, true);
+        ui.icon(c, "chevron.left", .{ .size = 9, .color = look.theme.muted });
+        ui.text(c, if (a.swarm_view_parent_title.len > 0) a.swarm_view_parent_title else "Back", .{
+            .size = 11,
+            .weight = .medium,
+            .color = look.theme.text,
+            .truncate = .ellipsis,
+            .max_lines = 1,
+        });
+        if (back.clicked()) a.backToParent();
+    }
     {
         const title_col = ui.div(c).column().grow().gap(1).minW(80);
         defer title_col.end();
-        ui.text(c, a.currentTitle(), .{ .size = 14, .weight = .semibold, .truncate = .ellipsis, .max_lines = 1 });
+        {
+            const title_row = ui.div(c).row().itemsCenter().gap(6);
+            defer title_row.end();
+            if (a.viewingSwarm()) {
+                const tag = ui.div(c).h(18).px(5).rounded(4).bg(look.accent_soft).center();
+                defer tag.end();
+                ui.text(c, "swarm", .{ .size = 9.5, .weight = .semibold, .color = look.theme.accent });
+            }
+            ui.text(c, a.currentTitle(), .{ .size = 14, .weight = .semibold, .truncate = .ellipsis, .max_lines = 1 });
+        }
         {
             const where = ui.div(c).row().itemsCenter().gap(4);
             defer where.end();
@@ -397,7 +471,11 @@ fn conversation(a: *App, c: *ui.Context) void {
         centered(c, "Loading conversation…", look);
         return;
     }
-    if (a.current.items.items.len == 0) {
+    if (a.current.items.items.len == 0 and a.swarms.len == 0) {
+        if (a.viewingSwarm()) {
+            centered(c, if (a.current.loading or a.current.running) "Waiting for the swarm's first message…" else "This swarm session has no messages.", look);
+            return;
+        }
         welcome(a, c);
         return;
     }
@@ -410,7 +488,142 @@ fn conversation(a: *App, c: *ui.Context) void {
             .turn => |t| turnLine(a, c, t),
         }
     }
+    swarmSection(a, c);
     _ = ui.div(c).h(2).wFull().end();
+}
+
+/// Swarm sessions of this conversation. They sit beside `items`, so a
+/// history reload (at every turn end) never loses a running one or its
+/// report, and several can be shown at once.
+fn swarmSection(a: *App, c: *ui.Context) void {
+    if (a.swarms.len == 0) return;
+    const look = a.look;
+    {
+        const head = ui.div(c).row().wFull().itemsCenter().gap(7).pt(2);
+        defer head.end();
+        ui.icon(c, "person.2", .{ .size = 11, .color = look.theme.muted });
+        ui.text(c, "Swarms", .{ .size = 11, .weight = .semibold, .color = look.theme.muted });
+        const active = a.activeSwarms();
+        if (active > 0) {
+            ui.textf(c, .{ .size = 10, .color = look.warning, .tabular = true }, "{d} active", .{active});
+        }
+        ui.spacer(c);
+        if (active > 0) {
+            const stop = ui.div(c).row().h(22).px(8).gap(4).itemsCenter().rounded(6).bg(look.raised).border(look.line).hover(look.hover).control();
+            defer stop.end();
+            ui.icon(c, "stop.fill", .{ .size = 8, .color = look.danger });
+            ui.text(c, "Stop all", .{ .size = 10, .color = look.theme.muted });
+            if (stop.clicked()) a.stopAllSwarms();
+        }
+    }
+    // Opening a swarm replaces the list this loop walks, so do it after the
+    // frame's cards have been built.
+    var open: ?usize = null;
+    for (a.swarms, 0..) |*s, i| {
+        if (swarmCard(a, c, s)) open = i;
+    }
+    if (open) |i| {
+        if (i < a.swarms.len) a.openSwarm(a.swarms[i]);
+    }
+}
+
+/// Draws one swarm card; true when its Open button was clicked.
+fn swarmCard(a: *App, c: *ui.Context, s: *SwarmInfo) bool {
+    const look = a.look;
+    const running = std.mem.eql(u8, s.state, "running");
+    const queued = std.mem.eql(u8, s.state, "queued");
+    const failed = std.mem.eql(u8, s.state, "failed");
+    const state_color = if (queued) look.theme.muted else if (running) look.warning else if (failed) look.danger else if (s.stopped) look.warning else look.success;
+    const state_label = if (s.stopped) "stopped" else if (s.state.len > 0) s.state else "running";
+    var open_clicked = false;
+
+    const card = ui.div(c).column().wFull().rounded(10).bg(look.raised).border(look.line).hover(look.hover);
+    defer card.end();
+    var toggle_clicked = false;
+    {
+        const top = ui.div(c).row().wFull().p(10).itemsCenter().gap(8);
+        defer top.end();
+        {
+            const ic = ui.div(c).size(24, 24).rounded(6).bg(look.code).center();
+            defer ic.end();
+            ui.icon(c, "person.2", .{ .size = 11, .color = look.theme.muted });
+        }
+        ui.text(c, "swarm", .{ .size = 11.5, .weight = .semibold });
+        if (s.id.len > 0) {
+            const short = s.id[0..@min(s.id.len, 14)];
+            ui.text(c, short, .{ .size = 10.5, .mono = true, .color = look.theme.muted });
+            const open = ui.div(c).row().h(20).px(6).gap(3).itemsCenter().rounded(5).bg(look.code).hover(look.hover).control();
+            defer open.end();
+            c.addA11y(open.index, .button, "Open the swarm session", "", false, true);
+            ui.icon(c, "arrow.up.right", .{ .size = 7.5, .color = look.theme.muted });
+            ui.text(c, "Open", .{ .size = 9.5, .color = look.theme.muted });
+            if (open.clicked()) open_clicked = true;
+        }
+        {
+            const pill = ui.div(c).row().h(20).px(6).gap(4).itemsCenter().roundedFull().bg(look.code);
+            defer pill.end();
+            _ = ui.div(c).size(5, 5).roundedFull().bg(state_color).end();
+            ui.text(c, state_label, .{ .size = 9.5, .color = look.theme.muted });
+        }
+        ui.spacer(c);
+        if (running or queued) {
+            const stop = ui.div(c).size(22, 22).center().rounded(5).hover(look.hover).control();
+            defer stop.end();
+            c.addA11y(stop.index, .button, "Stop swarm", "", false, true);
+            ui.icon(c, "stop.fill", .{ .size = 9, .color = look.danger });
+            if (stop.clicked()) a.stopSwarm(s.*);
+        }
+        if (s.report.len > 0) {
+            const toggle = ui.div(c).size(22, 22).center().rounded(5).hover(look.hover).control();
+            defer toggle.end();
+            c.addA11y(toggle.index, .button, if (s.expanded) "Hide the swarm report" else "Show the swarm report", "", false, true);
+            ui.icon(c, if (s.expanded) "chevron.up" else "chevron.down", .{ .size = 9, .color = look.theme.muted });
+            toggle_clicked = toggle.clicked();
+        }
+    }
+    {
+        const body = ui.div(c).column().wFull().px(10).pb(10).gap(6);
+        defer body.end();
+        ui.text(c, s.description, .{ .size = 12, .color = look.theme.text, .wrap = true, .leading = 1.35 });
+        if (queued) {
+            ui.text(c, "waiting for a free sub-agent slot", .{ .size = 10, .color = look.theme.muted });
+        } else if (running) {
+            ui.text(c, "shares this working tree and branch · changes are live", .{ .size = 10, .color = look.theme.muted });
+        }
+        if (failed and s.err.len > 0) {
+            ui.text(c, s.err, .{ .size = 10.5, .color = look.danger, .wrap = true, .max_lines = 4 });
+        }
+        if (s.report.len > 0) {
+            if (s.expanded) {
+                _ = ui.div(c).h(1).wFull().bg(look.line).end();
+                ui.markdown.view(c, s.report, .{ .size = 12.5, .wrap = true, .leading = 1.45 }, .{
+                    .code_background = look.code,
+                    .code_color = look.theme.text,
+                });
+            } else {
+                const preview = ui.div(c).row().wFull().gap(5);
+                defer preview.end();
+                ui.text(c, "reply", .{ .size = 9.5, .weight = .semibold, .color = look.theme.muted });
+                ui.text(c, jsonx.firstLine(s.report, 240), .{
+                    .size = 11,
+                    .color = look.theme.muted,
+                    .truncate = .ellipsis,
+                    .max_lines = 2,
+                });
+            }
+        }
+        if (s.report.len > 0 or s.tokens_in > 0) {
+            const meta = ui.div(c).row().wFull().itemsCenter().gap(7);
+            defer meta.end();
+            if (s.tokens_in > 0) {
+                ui.textf(c, .{ .size = 9.5, .color = look.theme.muted, .tabular = true }, "{d} in · {d} out", .{ s.tokens_in, s.tokens_out });
+            }
+            if (s.cost > 0) ui.textf(c, .{ .size = 9.5, .color = look.theme.muted, .tabular = true }, "${d:.3}", .{s.cost});
+            if (s.stop_reason.len > 0) ui.text(c, s.stop_reason, .{ .size = 9.5, .color = look.theme.muted });
+        }
+    }
+    if (toggle_clicked) s.expanded = !s.expanded;
+    return open_clicked;
 }
 
 fn welcome(a: *App, c: *ui.Context) void {
@@ -611,6 +824,10 @@ fn turnLine(a: *App, c: *ui.Context, t: @import("app.zig").Turn) void {
 }
 
 fn composer(a: *App, c: *ui.Context) void {
+    if (a.viewingSwarm()) {
+        swarmViewComposer(a, c);
+        return;
+    }
     const look = a.look;
     const wrap = ui.div(c).column().wFull().itemsCenter().px(24).pt(8).pb(16);
     defer wrap.end();
@@ -642,6 +859,8 @@ fn composer(a: *App, c: *ui.Context) void {
     const typed = std.mem.trim(u8, a.composer.text(), " \t\r\n").len > 0;
     if (a.queuedCount() > 0) {
         ui.textf(c, .{ .size = 10.5, .color = look.warning, .tabular = true }, "{d} queued · sends when the session is free", .{a.queuedCount()});
+    } else if (a.activeSwarms() > 0) {
+        ui.textf(c, .{ .size = 10.5, .color = look.theme.muted, .tabular = true }, "{d} swarm{s} active · reports join this conversation", .{ a.activeSwarms(), if (a.activeSwarms() == 1) "" else "s" });
     } else if (a.current.loading) {
         ui.text(c, "loading…", .{ .size = 10.5, .color = look.theme.muted });
     } else {
@@ -666,6 +885,31 @@ fn composer(a: *App, c: *ui.Context) void {
         ui.icon(c, "arrow.up", .{ .size = 13, .weight = .semibold, .color = if (ready) look.theme.accent_text else look.theme.muted });
         if (ready and send.clicked()) a.submit();
     }
+}
+
+fn swarmViewComposer(a: *App, c: *ui.Context) void {
+    const look = a.look;
+    const wrap = ui.div(c).column().wFull().itemsCenter().px(24).pt(8).pb(16);
+    defer wrap.end();
+    const card = ui.div(c).row().wFull().maxW(if (a.show_sidebar) 820 else c.size.w - 48).p(11).gap(10).itemsCenter().rounded(14).bg(look.raised).border(look.line).shadowMd();
+    defer card.end();
+    {
+        const ic = ui.div(c).size(28, 28).rounded(7).bg(look.code).center();
+        defer ic.end();
+        ui.icon(c, "person.2", .{ .size = 12, .color = look.theme.muted });
+    }
+    {
+        const words = ui.div(c).column().grow().gap(1);
+        defer words.end();
+        ui.text(c, "Reading a swarm session", .{ .size = 11.5, .weight = .semibold });
+        ui.text(c, "Read-only · the parent conversation keeps running in the background", .{
+            .size = 10,
+            .color = look.theme.muted,
+            .truncate = .ellipsis,
+            .max_lines = 1,
+        });
+    }
+    if (ui.button(c, "Back to parent", .{ .variant = .secondary, .size = 11.5 }).clicked) a.backToParent();
 }
 
 fn menuLeft(a: *App, c: *ui.Context, width: f32) f32 {

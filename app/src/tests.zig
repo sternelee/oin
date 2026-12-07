@@ -3,7 +3,9 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const app_mod = @import("app.zig");
 const view = @import("view.zig");
+const client_mod = @import("client.zig");
 const App = app_mod.App;
+const parseSwarmCommand = app_mod.parseSwarmCommand;
 
 test "the demo conversation draws" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
@@ -44,6 +46,9 @@ test "conversation text can be selected and copied" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
     defer t.deinit();
+    t.settle(0.1);
+    // The demo ends with swarm cards; start at the top of the conversation.
+    t.scroll(700, 400, 4000);
     t.settle(0.1);
     var found: ?ui.Rect = null;
     for (t.ctx.nodes.items) |n| switch (n.content) {
@@ -89,6 +94,8 @@ test "thinking is collapsed with its latest line and opens" {
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
     defer t.deinit();
+    t.settle(0.1);
+    t.scroll(700, 400, 4000);
     t.settle(0.1);
     var open = true;
     for (a.current.items.items) |item| switch (item) {
@@ -161,11 +168,200 @@ test "a prompt typed during a turn is queued" {
     a.current.id = "s1";
     a.current.loaded = true;
     a.current.running = true;
-    a.composer.set("/swarm fix the tests");
+    a.composer.set("look at the retry loop next");
     a.submit();
     try std.testing.expectEqual(@as(usize, 1), a.queuedCount());
-    try std.testing.expectEqualStrings("/swarm fix the tests", a.queued.items[0].text);
+    try std.testing.expectEqualStrings("look at the retry loop next", a.queued.items[0].text);
     try std.testing.expectEqualStrings("", a.composer.text());
+}
+
+test "/swarm is a command, not a queued prompt" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.current.id = "s1";
+    a.current.loaded = true;
+    a.current.running = true;
+    a.composer.set("/swarm fix the retry loop");
+    a.submit();
+    // It never becomes a prompt in the queue, also while a turn runs.
+    try std.testing.expectEqual(@as(usize, 0), a.queuedCount());
+    try std.testing.expectEqualStrings("", a.composer.text());
+}
+
+test "swarm subcommands parse as the terminal's do" {
+    try std.testing.expect(parseSwarmCommand("/swarmy") == null);
+    try std.testing.expect(parseSwarmCommand("swarm fix") == null);
+    try std.testing.expect(parseSwarmCommand("/swarm") != null);
+    try std.testing.expect(parseSwarmCommand("/swarm status") != null);
+    try std.testing.expectEqualStrings("fix the tests", parseSwarmCommand("/swarm fix the tests").?.start);
+    try std.testing.expectEqualStrings("all", parseSwarmCommand("/swarm stop").?.stop);
+    try std.testing.expectEqualStrings("s_abc", parseSwarmCommand("/swarm stop s_abc").?.stop);
+}
+
+test "a swarm typed before a conversation exists waits for it" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.creating = true;
+    a.composer.set("/swarm review the merge code");
+    a.submit();
+    try std.testing.expectEqual(@as(usize, 1), a.pending_swarms.items.len);
+    try std.testing.expectEqualStrings("/swarm review the merge code", a.pending_swarms.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), a.queuedCount());
+}
+
+test "several swarms fit beside one another and keep their reports" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.applySwarms(
+        \\{"swarms":[
+        \\{"id":"s_a","request_id":"q_a","state":"done","description":"first task","report":"first report","tokens_in":10,"tokens_out":2,"stop_reason":"end_turn"},
+        \\{"id":"s_b","request_id":"q_b","state":"running","description":"second task"}
+        \\],"queued":[]}
+    );
+    try std.testing.expectEqual(@as(usize, 2), a.swarms.len);
+    try std.testing.expectEqual(@as(usize, 1), a.activeSwarms());
+    try std.testing.expectEqualStrings("first report", a.swarms[0].report);
+    try std.testing.expect(a.swarms[0].expanded);
+    try std.testing.expect(!a.swarms[1].expanded);
+    // A running swarm and a finished one stay in their start order.
+    a.applySwarms(
+        \\{"swarms":[
+        \\{"id":"s_a","request_id":"q_a","state":"done","description":"first task","report":"first report"},
+        \\{"id":"s_b","request_id":"q_b","state":"done","description":"second task","report":"second report"}
+        \\],"queued":[]}
+    );
+    try std.testing.expectEqual(@as(usize, 0), a.activeSwarms());
+    try std.testing.expectEqualStrings("second report", a.swarms[1].report);
+}
+
+test "a queued swarm is shown until it starts" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.applySwarms(
+        \\{"swarms":[],"queued":[{"request_id":"q_waiting","description":"waiting task"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), a.swarms.len);
+    try std.testing.expectEqualStrings("queued", a.swarms[0].state);
+    try std.testing.expectEqual(@as(usize, 1), a.activeSwarms());
+}
+
+test "swarm cards show every concurrent session and its reply" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.2);
+    try std.testing.expect(t.containsText("Review the conflict resolver in src/subagent.zig"));
+    try std.testing.expect(t.containsText("Add an HTTP route for swarm sessions"));
+    try std.testing.expect(t.containsText("The resolver runs one per file"));
+    try std.testing.expect(t.containsText("Stop all"));
+}
+
+test "a swarm opens as its own read-only conversation and goes back" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    const parent = try std.testing.allocator.dupe(u8, a.current.id);
+    defer std.testing.allocator.free(parent);
+    try std.testing.expect(a.swarms.len > 0);
+    const description = try std.testing.allocator.dupe(u8, a.swarms[0].description);
+    defer std.testing.allocator.free(description);
+    const child = try std.testing.allocator.dupe(u8, a.swarms[0].id);
+    defer std.testing.allocator.free(child);
+    a.openSwarm(a.swarms[0]);
+    try std.testing.expect(a.viewingSwarm());
+    try std.testing.expectEqualStrings(child, a.current.id);
+    try std.testing.expectEqualStrings(description, a.currentTitle());
+    try std.testing.expect(a.current.items.items.len > 0);
+    // Sending into a swarm view is refused; the composer stays untouched.
+    a.composer.set("hello");
+    a.submit();
+    try std.testing.expect(a.error_text.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), a.queuedCount());
+    a.backToParent();
+    try std.testing.expect(!a.viewingSwarm());
+    try std.testing.expectEqualStrings(parent, a.current.id);
+    try std.testing.expect(a.swarms.len > 0);
+}
+
+test "the sidebar keeps the parent selected while a swarm is open" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    const parent = try std.testing.allocator.dupe(u8, a.current.id);
+    defer std.testing.allocator.free(parent);
+    a.openSwarm(a.swarms[0]);
+    try std.testing.expect(a.sessionSelected(parent));
+    a.backToParent();
+    try std.testing.expect(a.sessionSelected(parent));
+}
+
+test "clicking Open switches to the swarm conversation and Back returns" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.2);
+    try t.clickText("Open");
+    t.frame();
+    try std.testing.expect(a.viewingSwarm());
+    try std.testing.expect(t.containsText("Reading a swarm session"));
+    try std.testing.expect(t.containsText("Back to parent"));
+    try t.clickText("Back to parent");
+    t.frame();
+    try std.testing.expect(!a.viewingSwarm());
+    try std.testing.expect(t.containsText("Swarms"));
+}
+
+test "swarm starts go out at once, without a prompt queue" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.current.id = "s1";
+    a.current.loaded = true;
+    a.current.running = true;
+    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    a.client = client;
+
+    a.composer.set("/swarm first task");
+    a.submit();
+    a.composer.set("/swarm second task");
+    a.submit();
+
+    // Both are start requests, in order, sent beside the running turn.
+    try std.testing.expectEqual(@as(usize, 0), a.queuedCount());
+    try std.testing.expectEqual(@as(usize, 2), client.pending.items.len);
+    try std.testing.expectEqualStrings("first task", client.pending.items[0].swarm.task);
+    try std.testing.expectEqualStrings("second task", client.pending.items[1].swarm.task);
+    try std.testing.expectEqualStrings("s1", client.pending.items[0].swarm.sid);
+    try std.testing.expectEqual(@as(usize, 2), a.swarm_outbox.items.len);
+    try std.testing.expectEqualStrings("", a.composer.text());
+}
+
+test "swarm sessions are listed under their parent and open from the sidebar" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.2);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var els: std.ArrayList(ui.access.Element) = .empty;
+    try ui.access.tree(&t.ctx, arena.allocator(), &els);
+    var rows: usize = 0;
+    var target: ?ui.Rect = null;
+    for (els.items) |e| {
+        if (!std.mem.eql(u8, e.label, "swarm session")) continue;
+        rows += 1;
+        if (std.mem.indexOf(u8, e.value, "Review the conflict") != null) target = e.rect;
+    }
+    try std.testing.expectEqual(@as(usize, 2), rows);
+    const r = target orelse return error.TestUnexpectedResult;
+    t.click(r.x + 20, r.y + r.h / 2);
+    t.frame();
+    try std.testing.expect(a.viewingSwarm());
+    try std.testing.expectEqualStrings("s_demo_swarm_a", a.current.id);
 }
 
 test "the sidebar toggle widens the conversation" {

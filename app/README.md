@@ -40,12 +40,13 @@ Flags: `--demo`, `--cwd DIR`, `--server URL`, `--token TOKEN`, `--oi PATH`, `--l
 - **Markdown** in answers: headings, lists, inline code, code fences, and rich text.
 - **Selectable conversation**: drag across answers, code and tool output to select it; ⌘C copies, and a drag never toggles a tool card.
 - **Smooth scrolling**: a scroll that only moves the conversation reuses the last frame instead of rebuilding long messages; no nested clips or fading scrollbars stand in the way.
-- **Queued prompts**: sending while a turn runs (including `/swarm …`) queues the prompt, shows its count in the composer, and sends it when the session is free.
+- **Queued prompts**: sending while a turn runs queues the prompt, shows its count in the composer, and sends it when the session is free.
+- **Swarm sessions**: `/swarm <task>` starts a temporary parallel session in the same working tree and branch, even while a turn or another prompt is running. Several run at once; each appears as its own card with its state and, when it finishes, its report, and every swarm is also listed under its parent conversation in the sidebar. Click either to read that swarm's own conversation (live while it runs, its history after), read-only, with Back (or `⌘[`) returning to the parent. `/swarm` lists them, `/swarm stop <id|all>` (or Stop all) cancels them, and the app polls while one runs so reports land without a reload.
 - **Approvals** as a native card over the conversation: the summary, command, diff, and rules, with Reject / Always allow / Allow.
 - **Models** from `/models`, picked from the composer chip for the next turn; the picker opens above the chip, aligned with it, with a filter field for large catalogs.
 - **Slash commands** from `/commands` when you type `/`, filtered as you type; ↑/↓ moves the selection, Enter inserts it, Esc closes the menu.
 - **Wide mode**: the button at the right of the header hides the sidebar, and the conversation and composer use the whole window; `⌘\` does the same.
-- **Stop** a running turn, **New conversation**, and **refresh** with `⌘N`, `⌘R`, and `⌘K` to focus the composer.
+- **Stop** a running turn, **New conversation**, and **refresh** with `⌘N`, `⌘R`, `⌘K` to focus the composer, and `⌘[` to leave a swarm session.
 - **Auto-start** of the local daemon; `--server` to attach to an existing one.
 
 The app speaks only the documented `oi serve` HTTP API. It does not link the kernel, touch the database directly, or run commands itself.
@@ -76,8 +77,8 @@ Set `VERSION=...` to name a release. The bundle is ad-hoc signed; distribute it 
 
 - `src/client.zig`: request worker and SSE stream, both off the UI thread, handing messages to the view.
 - `src/server.zig`: reuse or start `oi serve`.
-- `src/app.zig`: sessions, the loaded conversation, and the SSE/HTTP actions.
-- `src/view.zig`: the sidebar, conversation, composer, model picker, approvals, and toast.
+- `src/app.zig`: sessions, the loaded conversation, swarm sessions, and the SSE/HTTP actions.
+- `src/view.zig`: the sidebar, conversation, swarm cards, composer, model picker, approvals, and toast.
 - `src/theme.zig`: the flat light and dark palettes.
 - `src/jsonx.zig`, `src/sse.zig`: small readers for the API and event stream.
 - `src/tests.zig`: the demo conversation, sidebar layout, picker, and welcome state through nanoui's `ui.Tester`.

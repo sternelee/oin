@@ -25,6 +25,10 @@ pub const Request = union(enum) {
     session: SessionRequest,
     create: []const u8,
     prompt: struct { sid: []const u8, text: []const u8, model: []const u8 },
+    swarm: struct { sid: []const u8, task: []const u8 },
+    swarms: SessionRequest,
+    swarms_all,
+    swarm_stop: struct { sid: []const u8, id: []const u8, all: bool },
     cancel: []const u8,
     answer: struct { id: []const u8, decision: []const u8 },
 };
@@ -35,6 +39,10 @@ pub const Kind = enum {
     session,
     create,
     prompt,
+    swarm,
+    swarms,
+    swarms_all,
+    swarm_stop,
     cancel,
     models,
     commands,
@@ -99,6 +107,18 @@ pub const Client = struct {
         self.mu.unlock(self.io);
     }
 
+    /// Frees queued work and the client. Call only once its worker threads
+    /// are stopped (or were never started, as in tests).
+    pub fn deinit(self: *Client) void {
+        for (self.pending.items) |r| self.freeRequest(r);
+        self.pending.deinit(self.gpa);
+        for (self.messages.items) |m| self.freeMessage(m);
+        self.messages.deinit(self.gpa);
+        self.gpa.free(self.base_url);
+        self.gpa.free(self.token);
+        self.gpa.destroy(self);
+    }
+
     /// Queues a request; its strings are copied and freed by the worker.
     pub fn send(self: *Client, req: Request) void {
         const owned = self.ownRequest(req) catch return;
@@ -131,6 +151,17 @@ pub const Client = struct {
                 .text = try self.gpa.dupe(u8, p.text),
                 .model = try self.gpa.dupe(u8, p.model),
             } },
+            .swarm => |s| .{ .swarm = .{
+                .sid = try self.gpa.dupe(u8, s.sid),
+                .task = try self.gpa.dupe(u8, s.task),
+            } },
+            .swarms => |s| .{ .swarms = .{ .id = try self.gpa.dupe(u8, s.id), .epoch = s.epoch } },
+            .swarms_all => .swarms_all,
+            .swarm_stop => |s| .{ .swarm_stop = .{
+                .sid = try self.gpa.dupe(u8, s.sid),
+                .id = try self.gpa.dupe(u8, s.id),
+                .all = s.all,
+            } },
             .answer => |a| .{ .answer = .{
                 .id = try self.gpa.dupe(u8, a.id),
                 .decision = try self.gpa.dupe(u8, a.decision),
@@ -148,6 +179,16 @@ pub const Client = struct {
                 self.gpa.free(p.sid);
                 self.gpa.free(p.text);
                 self.gpa.free(p.model);
+            },
+            .swarm => |s| {
+                self.gpa.free(s.sid);
+                self.gpa.free(s.task);
+            },
+            .swarms => |s| self.gpa.free(s.id),
+            .swarms_all => {},
+            .swarm_stop => |s| {
+                self.gpa.free(s.sid);
+                self.gpa.free(s.id);
             },
             .answer => |a| {
                 self.gpa.free(a.id);
@@ -307,7 +348,7 @@ fn handle(self: *Client, req: Request) void {
             else
                 postBody(a, .{}) catch return;
             const res = fetchJson(self, .POST, "/session", payload) catch |e| {
-                self.pushError(@errorName(e));
+                self.pushText(.create, 0, @errorName(e));
                 return;
             };
             defer self.gpa.free(res.body);
@@ -324,11 +365,60 @@ fn handle(self: *Client, req: Request) void {
             }) catch return;
             const path = std.fmt.allocPrint(a, "/session/{s}/prompt", .{p.sid}) catch return;
             const res = fetchJson(self, .POST, path, payload) catch |e| {
-                self.pushError(@errorName(e));
+                self.pushText(.prompt, 0, @errorName(e));
                 return;
             };
             defer self.gpa.free(res.body);
             self.pushText(.prompt, res.status, res.body);
+        },
+        .swarm => |p| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const Body = struct { task: []const u8 };
+            const payload = postBody(a, Body{ .task = p.task }) catch return;
+            const path = std.fmt.allocPrint(a, "/session/{s}/swarm", .{p.sid}) catch return;
+            const res = fetchJson(self, .POST, path, payload) catch |e| {
+                self.pushTextAt(.swarm, 0, @errorName(e), 0);
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.swarm, res.status, res.body);
+        },
+        .swarms => |s| {
+            const path = std.fmt.allocPrint(self.gpa, "/session/{s}/swarms", .{s.id}) catch return;
+            defer self.gpa.free(path);
+            const res = fetchJson(self, .GET, path, "") catch |e| {
+                self.pushTextAt(.swarms, 0, @errorName(e), s.epoch);
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushTextAt(.swarms, res.status, res.body, s.epoch);
+        },
+        .swarms_all => {
+            const res = fetchJson(self, .GET, "/swarms", "") catch |e| {
+                self.pushText(.swarms_all, 0, @errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.swarms_all, res.status, res.body);
+        },
+        .swarm_stop => |s| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const Body = struct { id: ?[]const u8 = null, all: ?bool = null };
+            const payload = postBody(a, Body{
+                .id = if (s.all or s.id.len == 0) null else s.id,
+                .all = if (s.all) true else null,
+            }) catch return;
+            const path = std.fmt.allocPrint(a, "/session/{s}/swarm/stop", .{s.sid}) catch return;
+            const res = fetchJson(self, .POST, path, payload) catch |e| {
+                self.pushText(.swarm_stop, 0, @errorName(e));
+                return;
+            };
+            defer self.gpa.free(res.body);
+            self.pushText(.swarm_stop, res.status, res.body);
         },
         .cancel => |id| {
             var arena: std.heap.ArenaAllocator = .init(self.gpa);
