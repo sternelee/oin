@@ -43,6 +43,21 @@ like any other sub-agent session (`oi log <id>`, children under the parent).
 There is no `swarm_merge` event and no automatic commit. The parent and the
 swarm see the same `git diff`.
 
+The HTTP daemon has the same three forms, for clients other than the terminal:
+`POST /session/{id}/swarm {"task": "…"}` starts one and answers at once (also
+during a turn), `GET /session/{id}/swarms` lists this session's swarms with
+their state and, once settled, their report, `GET /swarms` lists every
+swarm in the daemon with its `parent_session_id`, and
+`POST /session/{id}/swarm/stop {"id": "s_…"}` (or `{"all": true}`) cancels
+them. The native app uses these routes: `/swarm <task>` works in its composer
+while a turn runs, several swarm cards run side by side, and each card shows
+its report when it lands. Each swarm is also listed under its parent
+conversation in the sidebar. Clicking a card's **Open** or the sidebar row
+switches the app to that swarm's own child session (`GET /session/{id}` works
+for sub-agent sessions too, and its `running` flag follows the worker), so its
+live messages and tools can be read while it works and its full history after;
+the view is read-only and **Back** (`⌘[`) returns to the parent.
+
 ## Commands
 
 | Command | What it does |
