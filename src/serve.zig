@@ -34,6 +34,7 @@ const checkpoint = @import("checkpoint.zig");
 const rewind = @import("rewind.zig");
 const commands = @import("commands.zig");
 const config = @import("config.zig");
+const subagent = @import("subagent.zig");
 const Store = @import("Store.zig");
 const Kernel = @import("Kernel.zig");
 const build_options = @import("build_options");
@@ -83,21 +84,31 @@ const Server = struct {
     exposed: bool = false,
 
     busy_mu: Io.Mutex = .init,
-    /// Root sessions with a turn running (GET /session reports them).
+    /// Sessions with a turn running (roots and sub-agents; GET /session
+    /// reports them, so a swarm's child session shows its live state too).
     busy: std.StringHashMapUnmanaged(void) = .empty,
 
     /// Kernel sink (main thread): follows turns starting and ending.
+    /// Sub-agents do not emit turn_start/turn_end (only roots do), so their
+    /// agent_start/agent_end mark their own sessions busy.
     fn track(srv: *Server, u: Kernel.Update) void {
-        if (u.parent_session_id.len > 0) return;
-        if (u.kind != .turn_start and u.kind != .turn_end) return;
+        switch (u.kind) {
+            .turn_start, .agent_start => {},
+            .turn_end, .agent_end => {},
+            else => return,
+        }
         srv.busy_mu.lockUncancelable(srv.io);
         defer srv.busy_mu.unlock(srv.io);
-        if (u.kind == .turn_start) {
-            if (srv.busy.contains(u.session_id)) return;
-            const key = srv.gpa.dupe(u8, u.session_id) catch return;
-            srv.busy.put(srv.gpa, key, {}) catch srv.gpa.free(key);
-        } else if (srv.busy.fetchRemove(u.session_id)) |kv| {
-            srv.gpa.free(kv.key);
+        switch (u.kind) {
+            .turn_start, .agent_start => {
+                if (srv.busy.contains(u.session_id)) return;
+                const key = srv.gpa.dupe(u8, u.session_id) catch return;
+                srv.busy.put(srv.gpa, key, {}) catch srv.gpa.free(key);
+            },
+            .turn_end, .agent_end => {
+                if (srv.busy.fetchRemove(u.session_id)) |kv| srv.gpa.free(kv.key);
+            },
+            else => unreachable,
         }
     }
 
@@ -127,7 +138,7 @@ const Cmd = struct {
     result: []u8 = &.{},
     done: Io.Event = .unset,
 
-    const Kind = enum { new, prompt, rewind, @"export", import, cancel, children, commands, models, add_project, remove_project };
+    const Kind = enum { new, prompt, rewind, @"export", import, cancel, children, commands, models, swarm, swarms, swarms_all, swarm_stop, add_project, remove_project };
 };
 
 /// A turn started by POST /session/{id}/prompt.
@@ -303,6 +314,51 @@ pub fn modelCaps(b: *std.ArrayList(u8), a: Allocator, m: @import("catalog.zig").
     try b.print(a, ",\"fast\":{}", .{m.fastMode() != .none});
 }
 
+/// Writes `"swarms":[…],"queued":[…]` (the caller closes the object) for
+/// one session (`sid` = "" lists every session's). Reports are sent only
+/// once a swarm settles: a polling client would otherwise refetch a long
+/// report on every tick.
+fn writeSwarms(b: *std.ArrayList(u8), a: Allocator, k: *Kernel, sid: []const u8) Allocator.Error!void {
+    try b.appendSlice(a, "\"swarms\":[");
+    var n: usize = 0;
+    for (k.agents.swarms.items) |e| {
+        if (sid.len > 0 and !std.mem.eql(u8, e.parent_sid, sid)) continue;
+        if (n > 0) try b.append(a, ',');
+        const settled = e.state == .done or e.state == .failed;
+        try b.print(a, "{{\"id\":{f},\"request_id\":{f},\"parent_session_id\":{f},\"state\":\"{s}\",\"description\":{f},\"cwd\":{f},\"report\":{f},\"footer\":{f},\"stop_reason\":{f},\"err\":{f},\"stopped\":{},\"delivered\":{},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d}}}", .{
+            json.fmtString(e.id),
+            json.fmtString(e.request_id),
+            json.fmtString(e.parent_sid),
+            @tagName(e.state),
+            json.fmtString(e.description),
+            json.fmtString(e.cwd),
+            json.fmtString(if (settled) e.report else ""),
+            json.fmtString(if (settled) e.footer else ""),
+            json.fmtString(e.stop_reason),
+            json.fmtString(e.err),
+            e.stopped,
+            e.delivered,
+            e.tokens_in,
+            e.tokens_out,
+            e.cost_usd,
+        });
+        n += 1;
+    }
+    try b.appendSlice(a, "],\"queued\":[");
+    var qn: usize = 0;
+    for (k.agents.swarm_requests.items) |q| {
+        if (sid.len > 0 and !std.mem.eql(u8, q.parent_sid, sid)) continue;
+        if (qn > 0) try b.append(a, ',');
+        try b.print(a, "{{\"request_id\":{f},\"parent_session_id\":{f},\"description\":{f}}}", .{
+            json.fmtString(q.id),
+            json.fmtString(q.parent_sid),
+            json.fmtString(q.description),
+        });
+        qn += 1;
+    }
+    try b.append(a, ']');
+}
+
 /// Runs a command on the main thread. Returns true when the command's
 /// `done` is set later (a prompt that waits for its turn).
 fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
@@ -433,6 +489,62 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
             for (k.skills.list.items) |sk| try b.print(a, ",{{\"name\":{f},\"description\":{f},\"argument_hint\":\"[task]\",\"source\":{f}}}", .{ json.fmtString(sk.name), json.fmtString(sk.description), json.fmtString(sk.path) });
             try b.appendSlice(a, "]}");
             cmd.result = try gpa.dupe(u8, b.items);
+        },
+        .swarm => {
+            const info = (k.store.getSession(a, cmd.sid) catch null) orelse {
+                cmd.status = 404;
+                cmd.result = try gpa.dupe(u8, "{\"error\":\"no such session\"}");
+                return false;
+            };
+            if (info.parent_session.len > 0) {
+                cmd.status = 409;
+                cmd.result = try gpa.dupe(u8, "{\"error\":\"a sub-agent session cannot start a swarm\"}");
+                return false;
+            }
+            const v = json.parseOrNull(a, cmd.arg) orelse json.emptyObject();
+            const msg = subagent.requestSwarm(k, a, cmd.sid, json.str(v, "task")) catch |e| {
+                cmd.status = switch (e) {
+                    error.Empty => 400,
+                    error.NoSession => 404,
+                    error.ReadOnly => 409,
+                    error.OutOfMemory => 500,
+                };
+                const why: []const u8 = switch (e) {
+                    error.Empty => "task is required",
+                    error.NoSession => "no such session",
+                    error.ReadOnly => "swarm sessions write files; leave read-only mode first",
+                    error.OutOfMemory => "out of memory",
+                };
+                cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(why)});
+                return false;
+            };
+            var b: std.ArrayList(u8) = .empty;
+            try b.print(a, "{{\"text\":{f},", .{json.fmtString(msg)});
+            try writeSwarms(&b, a, k, cmd.sid);
+            try b.append(a, '}');
+            cmd.status = 202;
+            cmd.result = try gpa.dupe(u8, b.items);
+        },
+        .swarms => {
+            var b: std.ArrayList(u8) = .empty;
+            try b.append(a, '{');
+            try writeSwarms(&b, a, k, cmd.sid);
+            try b.append(a, '}');
+            cmd.result = try gpa.dupe(u8, b.items);
+        },
+        .swarms_all => {
+            var b: std.ArrayList(u8) = .empty;
+            try b.append(a, '{');
+            try writeSwarms(&b, a, k, "");
+            try b.append(a, '}');
+            cmd.result = try gpa.dupe(u8, b.items);
+        },
+        .swarm_stop => {
+            const v = json.parseOrNull(a, cmd.arg) orelse json.emptyObject();
+            // An empty id means every swarm of this session, as in the TUI.
+            const which = if (json.boolean(v, "all")) "all" else json.str(v, "id");
+            const n = subagent.stopSwarms(k, cmd.sid, which);
+            cmd.result = try std.fmt.allocPrint(gpa, "{{\"stopped\":{d}}}", .{n});
         },
         .rewind => {
             const v = json.parseOrNull(a, cmd.arg) orelse json.emptyObject();
@@ -733,6 +845,7 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
     const first = parts.next() orelse "";
     const sid = parts.next() orelse "";
     const sub = parts.next() orelse "";
+    const verb = parts.next() orelse "";
     const get = req.method == .GET;
     const post = req.method == .POST;
     const eql = std.mem.eql;
@@ -741,6 +854,7 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
     if (get and eql(u8, first, "events")) return events(srv, request, queryParam(req.query, "session"));
     if (get and eql(u8, first, "commands")) return command(srv, request, .{ .kind = .commands }, 200);
     if (get and eql(u8, first, "models")) return command(srv, request, .{ .kind = .models }, 200);
+    if (get and eql(u8, first, "swarms") and sid.len == 0) return command(srv, request, .{ .kind = .swarms_all }, 200);
     if (eql(u8, first, "session")) {
         if (get and sid.len == 0) return withStore(srv, a, request, req.query, listSessions);
         if (post and sid.len == 0) {
@@ -758,6 +872,17 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
             return command(srv, request, .{ .kind = .prompt, .sid = sid, .arg = req.body }, 200);
         }
         if (post and eql(u8, sub, "cancel")) return command(srv, request, .{ .kind = .cancel, .sid = sid }, 202);
+        // A swarm starts a background child session; it answers at once,
+        // also while a turn runs on the parent.
+        if (post and eql(u8, sub, "swarm") and verb.len == 0) {
+            const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
+            if (json.str(v, "task").len == 0) return respondJson(request, 400, "{\"error\":\"task is required\"}");
+            return command(srv, request, .{ .kind = .swarm, .sid = sid, .arg = req.body }, 202);
+        }
+        if (post and eql(u8, sub, "swarm") and eql(u8, verb, "stop")) {
+            return command(srv, request, .{ .kind = .swarm_stop, .sid = sid, .arg = req.body }, 200);
+        }
+        if (get and eql(u8, sub, "swarms")) return command(srv, request, .{ .kind = .swarms, .sid = sid }, 200);
         if (post and eql(u8, sub, "rewind")) {
             const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
             if (json.str(v, "event_id").len == 0) return respondJson(request, 400, "{\"error\":\"event_id is required\"}");
@@ -1249,6 +1374,7 @@ pub const openapi_spec =
     \\      "Session": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "cwd": {"type": "string"}, "head": {"type": "string"}, "events": {"type": "integer"}, "created_ns": {"type": "integer"}, "running": {"type": "boolean", "description": "a turn is running"}}},
     \\      "Event": {"type": "object", "properties": {"id": {"type": "string"}, "kind": {"type": "string", "enum": ["user", "assistant", "tool_result", "inner_tool_call", "tools_activated", "compaction", "plugin_load", "plugin_reload", "steer", "agent_spawn", "agent_report"]}, "ts_ns": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "tainted": {"type": "boolean"}, "payload": {"type": "object"}}},
     \\      "Child": {"type": "object", "description": "A sub-agent session started by this session", "properties": {"id": {"type": "string"}, "agent": {"type": "string"}, "title": {"type": "string"}, "state": {"type": "string", "enum": ["queued", "running", "done"]}, "events": {"type": "integer"}, "spawn_event": {"type": "string"}}},
+    \\      "Swarm": {"type": "object", "description": "A temporary parallel session in the parent's working tree and branch", "properties": {"id": {"type": "string", "description": "child session id (\"\" until it starts)"}, "request_id": {"type": "string"}, "parent_session_id": {"type": "string", "description": "the root session that started it"}, "state": {"type": "string", "enum": ["queued", "running", "done", "failed"]}, "description": {"type": "string"}, "cwd": {"type": "string"}, "report": {"type": "string", "description": "final report, once the swarm settles"}, "footer": {"type": "string"}, "stop_reason": {"type": "string"}, "err": {"type": "string"}, "stopped": {"type": "boolean"}, "delivered": {"type": "boolean", "description": "its report has joined the parent conversation"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}}},
     \\      "Update": {"type": "object", "description": "Data of every /events message", "properties": {"session_id": {"type": "string"}, "text": {"type": "string"}, "tool_id": {"type": "string"}, "tool_name": {"type": "string"}, "is_error": {"type": "boolean"}, "parent_session_id": {"type": "string", "description": "set for a sub-agent's session"}, "parent_tool_id": {"type": "string", "description": "the parent's agent tool call"}, "root_session_id": {"type": "string"}, "agent": {"type": "string"}, "depth": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}, "raw": {"type": "string", "description": "JSON details: a tool_call's input; a permission notice's {permission_id, command, diff, rules}"}}},
     \\      "TurnResult": {"type": "object", "properties": {"session_id": {"type": "string"}, "model": {"type": "string"}, "stop_reason": {"type": "string"}, "steps": {"type": "integer"}, "tokens_in": {"type": "integer"}, "tokens_out": {"type": "integer"}, "cost_usd": {"type": "number"}, "error": {"type": ["string", "null"]}}},
     \\      "Error": {"type": "object", "properties": {"error": {"type": "string"}}}
@@ -1266,6 +1392,10 @@ pub const openapi_spec =
     \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn (slash commands and @-mentions in the text are expanded). Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "reasoning effort for this turn, clamped to what the model accepts; defaults to the configured one"}, "fast": {"type": "boolean", "description": "fast mode (faster output at premium pricing) where the model has it; defaults to the configured setting"}, "wait": {"type": "boolean", "default": false}, "images": {"type": "array", "description": "images sent with the text (PNG, JPEG, GIF, WebP; at most 5 MB each)", "items": {"type": "object", "required": ["media_type", "data"], "properties": {"media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text, unknown model or invalid image"}, "409": {"description": "a turn is already running on this session"}}}},
     \\    "/session/{id}/cancel": {"post": {"summary": "Cancel this session's running turn and the sub-agents it waits on (background sub-agents keep running)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"202": {"description": "cancelling"}, "409": {"description": "no turn is running"}}}},
     \\    "/session/{id}/children": {"get": {"summary": "The sub-agent sessions this session started", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "children", "content": {"application/json": {"schema": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/components/schemas/Child"}}}}}}}}}},
+    \\    "/session/{id}/swarm": {"post": {"summary": "Start a swarm: a temporary parallel session in this working tree and branch. Returns 202 at once, also while a turn runs; several may run at once, and its report joins the conversation when it finishes.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["task"], "properties": {"task": {"type": "string"}}}}}}, "responses": {"202": {"description": "{text, swarms, queued}"}, "400": {"description": "missing task"}, "404": {"description": "no such session"}, "409": {"description": "read-only mode"}}}},
+    \\    "/session/{id}/swarms": {"get": {"summary": "This session's swarm sessions (live, finished and queued), newest state; reports are included once a swarm settles", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "{swarms: [Swarm], queued: [{request_id, description}]}"}}}},
+    \\    "/swarms": {"get": {"summary": "Every swarm session in this daemon, with parent_session_id, for a client that lists them under their parent", "responses": {"200": {"description": "{swarms: [Swarm], queued: [{request_id, parent_session_id, description}]}"}}}},
+    \\    "/session/{id}/swarm/stop": {"post": {"summary": "Cancel this session's swarm sessions and their conflict resolvers", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string", "description": "a child session id prefix; omit to stop all"}, "all": {"type": "boolean"}}}}}}, "responses": {"200": {"description": "{stopped: n}"}}}},
     \\    "/session/{id}/rewind": {"post": {"summary": "Move the head to an earlier event and restore the files oi wrote since", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["event_id"], "properties": {"event_id": {"type": "string"}, "files": {"type": "boolean", "default": true, "description": "also restore the workspace files"}, "force": {"type": "boolean", "default": false, "description": "overwrite files changed since oi wrote them"}}}}}}, "responses": {"200": {"description": "moved; lists restored, conflicting and failed files"}, "409": {"description": "the session is busy"}}}},
     \\    "/project": {"get": {"summary": "Projects: the directories sessions ran in plus added ones, most recently used first", "responses": {"200": {"description": "{default, home, projects: [{path, name, sessions, last_ns}]}"}}}, "post": {"summary": "Add a project (an existing directory; ~ is expanded)", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}}}}, "responses": {"201": {"description": "added"}, "400": {"description": "not an absolute path or not a directory"}}}, "delete": {"summary": "Remove a project from the list (its sessions are kept)", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}}}}, "responses": {"200": {"description": "removed"}}}},
     \\    "/upload": {"post": {"summary": "Save a file where the agent can read it (mention the returned path as @path)", "parameters": [{"name": "name", "in": "query", "schema": {"type": "string"}}], "requestBody": {"content": {"application/octet-stream": {}}}, "responses": {"201": {"description": "{path, name, size}"}, "413": {"description": "over 32 MB"}}}},
