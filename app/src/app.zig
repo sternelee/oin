@@ -679,7 +679,9 @@ pub const App = struct {
     fn onSwarms(self: *App, msg: client_mod.Message) void {
         if (msg.epoch != self.swarm_epoch) return;
         if (msg.status != 200) {
-            if (msg.status >= 400) self.setStatusError(msg, "Could not load swarm sessions");
+            // A daemon from before swarm support returns 404: cards and
+            // sidebar rows stay empty, without a startup error.
+            if (msg.status >= 400 and msg.status != 404) self.setStatusError(msg, "Could not load swarm sessions");
             return;
         }
         self.applySwarms(msg.body);
@@ -1066,18 +1068,26 @@ pub const App = struct {
             },
             .sse_open => self.onSseOpen(),
             .sse_error => {
+                // A reconnect is automatic. During startup the daemon may
+                // not be ready yet: the footer shows that, without a toast
+                // that would flash on every launch. A live stream that
+                // drops is worth telling.
+                const was_live = self.connection == .live;
                 self.connection = .offline;
-                // A reconnect is automatic; only a first, hard failure is a toast.
-                if (self.current.id.len == 0 and !self.creating) self.setError("Cannot reach oi serve. Is it running?");
+                if (was_live and self.current.id.len == 0 and !self.creating) {
+                    self.setError("Lost the connection to oi serve; reconnecting…");
+                }
             },
             .event => self.onEvent(msg.tag, msg.body),
         }
     }
 
-    fn onHealth(self: *App, msg: client_mod.Message) void {
+    pub fn onHealth(self: *App, msg: client_mod.Message) void {
         if (msg.status != 200) {
+            // The daemon may still be coming up, and the SSE stream retries
+            // on its own; the footer already says offline. A toast here
+            // would flash on every launch for a transient miss.
             self.connection = .offline;
-            self.setError("Cannot reach oi serve. Start one with `oi serve`, or pass --server.");
             return;
         }
         const parsed = std.json.parseFromSlice(Value, self.gpa, msg.body, .{}) catch return;

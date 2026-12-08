@@ -863,17 +863,15 @@ fn composer(a: *App, c: *ui.Context) void {
         ui.textf(c, .{ .size = 10.5, .color = look.theme.muted, .tabular = true }, "{d} swarm{s} active · reports join this conversation", .{ a.activeSwarms(), if (a.activeSwarms() == 1) "" else "s" });
     } else if (a.current.loading) {
         ui.text(c, "loading…", .{ .size = 10.5, .color = look.theme.muted });
+    } else if (a.current.running) {
+        ui.text(c, "↵ queue · ⇧↵ new line · / commands", .{ .size = 10.5, .color = look.theme.muted });
     } else {
         ui.text(c, "↵ send · ⇧↵ new line · / commands", .{ .size = 10.5, .color = look.theme.muted });
     }
     ui.spacer(c);
     if (a.current.running) {
-        // A prompt typed during a turn is queued: Enter, or this arrow.
-        const ready = !a.creating and !a.current.loading and typed;
-        const queue = ui.div(c).size(30, 30).roundedFull().bg(if (ready) look.theme.accent else look.code).center().control();
-        defer queue.end();
-        ui.icon(c, "arrow.up", .{ .size = 13, .weight = .semibold, .color = if (ready) look.theme.accent_text else look.theme.muted });
-        if (ready and queue.clicked()) a.submit();
+        // Enter (or the queue hint above) still queues a prompt; the only
+        // button here is Stop, never Stop and Send together.
         const stop = ui.div(c).size(30, 30).roundedFull().bg(look.theme.text).center().control();
         defer stop.end();
         ui.icon(c, "stop.fill", .{ .size = 11, .color = look.theme.background });
@@ -1121,8 +1119,13 @@ fn toast(a: *App, c: *ui.Context) void {
     const box = ui.div(c).fixed().offset(x, 66).w(w).row().itemsCenter().gap(9).p(10).rounded(10).bg(look.raised).border(look.danger.alpha(0.45)).shadowMd().layer(12);
     defer box.end();
     ui.icon(c, "exclamationmark.circle", .{ .size = 13, .color = look.danger });
-    ui.text(c, a.error_text, .{ .size = 11.5, .wrap = true, .color = look.theme.text, .max_lines = 3 });
-    ui.spacer(c);
+    {
+        // A wrapping text directly in the row could be squeezed to zero
+        // width by the close button; give it the row's free space.
+        const words = ui.div(c).row().grow();
+        defer words.end();
+        ui.text(c, a.error_text, .{ .size = 11.5, .wrap = true, .color = look.theme.text, .max_lines = 3 });
+    }
     const xb = ui.div(c).size(20, 20).center().rounded(5).hover(look.hover).control();
     defer xb.end();
     ui.icon(c, "xmark", .{ .size = 9, .color = look.theme.muted });

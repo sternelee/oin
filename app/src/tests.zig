@@ -364,6 +364,53 @@ test "swarm sessions are listed under their parent and open from the sidebar" {
     try std.testing.expectEqualStrings("s_demo_swarm_a", a.current.id);
 }
 
+test "a failed startup health check does not raise a toast" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.onHealth(.{ .kind = .health, .status = 0 });
+    try std.testing.expectEqual(@as(usize, 0), a.error_text.len);
+    try std.testing.expectEqual(app_mod.Connection.offline, a.connection);
+}
+
+test "the error toast shows its message" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    a.setError("Cannot reach oi serve. Is it running?");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.frame();
+    var found = false;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .text => |tx| {
+            if (std.mem.indexOf(u8, tx.str, "Cannot reach oi serve") != null and n.rect.w > 100) found = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(found);
+}
+
+test "a running turn shows Stop, not a send arrow" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    a.current.running = true;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.frame();
+    var arrows: usize = 0;
+    var stops: usize = 0;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .icon => |ic| {
+            if (std.mem.eql(u8, ic.name, "arrow.up")) arrows += 1;
+            if (std.mem.eql(u8, ic.name, "stop.fill")) stops += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 0), arrows);
+    try std.testing.expect(stops >= 1);
+}
+
 test "the sidebar toggle widens the conversation" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
     defer a.deinit();
