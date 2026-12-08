@@ -276,6 +276,8 @@ pub const SwarmEntry = struct {
     /// When the worker settled (monotonic ms): settled entries are kept for
     /// `/swarm status` and the HTTP listing, then pruned.
     ended_ms: i64 = 0,
+    /// Delivery attempts that failed to record the report (bounded retries).
+    deliver_tries: u8 = 0,
 
     fn create(k: *Kernel, req: *const SwarmRequest) !*SwarmEntry {
         const e = try k.gpa.create(SwarmEntry);
@@ -1329,21 +1331,36 @@ fn flushSwarmEvents(k: *Kernel, sid: []const u8) void {
         if (!(e.state == .done or e.state == .failed)) continue;
         if (!std.mem.eql(u8, e.parent_sid, sid)) continue;
         if (e.report_event.len == 0) continue;
-        flushSwarmAt(k, e);
+        _ = flushSwarmAt(k, e);
     }
 }
 
-fn flushSwarmAt(k: *Kernel, e: *SwarmEntry) void {
-    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
-    defer scratch.deinit();
-    const a = scratch.allocator();
-    if (e.report_event.len > 0) _ = k.store.append(a, e.parent_sid, "agent_report", e.report_event, .{ .tainted = true }) catch return;
-    e.delivered = true;
+/// Appends the report as an `agent_report` event. False while it could not
+/// be stored yet: the next tick retries, up to a few times.
+fn flushSwarmAt(k: *Kernel, e: *SwarmEntry) bool {
+    if (e.report_event.len == 0) {
+        e.delivered = true;
+        return false;
+    }
+    if (!e.delivered) {
+        var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+        defer scratch.deinit();
+        if (k.store.append(scratch.allocator(), e.parent_sid, "agent_report", e.report_event, .{ .tainted = true })) |_| {
+            e.delivered = true;
+        } else |_| {
+            // a persistent store error must not keep every client pumping
+            e.deliver_tries +|= 1;
+            if (e.deliver_tries < 3) return false;
+            e.delivered = true;
+            k.notice(e.parent_sid, "swarm {s}: its report could not be recorded", .{e.id[0..@min(e.id.len, 10)]});
+            return false;
+        }
+    }
+    return true;
 }
 
 fn flushSwarm(k: *Kernel, e: *SwarmEntry) void {
-    flushSwarmAt(k, e);
-    if (!e.delivered) return; // a store error: retry on the next tick
+    if (!flushSwarmAt(k, e)) return;
     if (swarmReportsPending(&k.agents, e.parent_sid)) return;
     wakeParent(k, e.parent_sid);
 }
