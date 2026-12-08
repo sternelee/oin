@@ -1167,6 +1167,13 @@ const AutoTurn = struct {
 
 pub const SwarmError = error{ Empty, NoSession, ReadOnly, OutOfMemory };
 
+/// The prefix that names a swarm session in listings, notices and
+/// `/swarm stop`: ids are `s_` + 16 hex digits of the start time + 8 random,
+/// so a shorter prefix is the same for swarms started in the same seconds.
+pub fn shortId(id: []const u8) []const u8 {
+    return id[0..@min(id.len, 14)];
+}
+
 /// `/swarm <task>`: queues a parallel session in the same working tree and
 /// branch as its parent. It runs in the background; its report is delivered
 /// to the parent when it finishes. No worktree and no branch merge are
@@ -1208,7 +1215,7 @@ pub fn requestSwarm(k: *Kernel, a: Allocator, sid: []const u8, task_in: []const 
     for (k.agents.swarms.items) |e| {
         if (!std.mem.eql(u8, e.request_id, rid)) continue;
         if (e.id.len == 0) return std.fmt.allocPrint(a, "swarm could not start: {s}", .{if (e.err.len > 0) e.err else "unknown error"});
-        const short = e.id[0..@min(e.id.len, 10)];
+        const short = shortId(e.id);
         if (e.state == .failed) return std.fmt.allocPrint(a, "swarm {s} failed: {s}", .{ short, util.firstLine(if (e.err.len > 0) e.err else e.report, 160) });
         return std.fmt.allocPrint(a, "swarm {s} started · {s}\n  shares this working tree and branch · changes are live while it runs\n  runs in the background; its report joins this conversation when it finishes", .{ short, e.description });
     }
@@ -1229,7 +1236,7 @@ pub fn describeSwarms(k: *Kernel, a: Allocator, sid: []const u8, w: *Io.Writer) 
         if (!std.mem.eql(u8, e.parent_sid, sid)) continue;
         if (!any) try w.writeAll("swarm sessions for this session:\n");
         any = true;
-        const id = if (e.id.len > 0) e.id[0..@min(e.id.len, 14)] else "(queued)";
+        const id = if (e.id.len > 0) shortId(e.id) else "(queued)";
         var state_buf: [32]u8 = undefined;
         const state = std.fmt.bufPrint(&state_buf, "{s}{s}", .{ @tagName(e.state), if (e.delivered) " · delivered" else "" }) catch @tagName(e.state);
         try w.print("  {s}  {s: <20} {s}\n", .{ id, state, util.firstLine(e.description, 70) });
@@ -1352,7 +1359,7 @@ fn flushSwarmAt(k: *Kernel, e: *SwarmEntry) bool {
             e.deliver_tries +|= 1;
             if (e.deliver_tries < 3) return false;
             e.delivered = true;
-            k.notice(e.parent_sid, "swarm {s}: its report could not be recorded", .{e.id[0..@min(e.id.len, 10)]});
+            k.notice(e.parent_sid, "swarm {s}: its report could not be recorded", .{shortId(e.id)});
             return false;
         }
     }
@@ -1470,7 +1477,7 @@ fn startSwarmRequest(k: *Kernel, q: *const SwarmRequest) error{ OutOfMemory, Sto
         buildSwarmReport(k, e);
         return;
     };
-    k.notice(q.parent_sid, "swarm {s} started · {s}", .{ cid[0..@min(cid.len, 10)], q.description });
+    k.notice(q.parent_sid, "swarm {s} started · {s}", .{ shortId(cid), q.description });
 }
 
 fn findSwarm(k: *Kernel, child_id: []const u8) ?*SwarmEntry {

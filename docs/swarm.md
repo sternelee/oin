@@ -67,6 +67,28 @@ the view is read-only and **Back** (`⌘[`) returns to the parent.
 | `/swarm` or `/swarm status` | List this session's swarms and their state. |
 | `/swarm stop <id\|all>` | Cancel workers and conflict resolvers. |
 
+## Watching a swarm
+
+While a session has swarms, the terminal UI shows a strip of chips directly
+above the input box: one chip per swarm with its state (a spinner while it
+runs, `✓` done, `✗` failed, `■` stopped, `·` queued), its short id, its task
+and its age, plus an active count on the right. The conversation shrinks by
+the strip's row, so nothing is covered.
+
+`ctrl+g` cycles the panel through three views:
+
+- **off** — just the strip; the status bar mentions `ctrl+g swarm`.
+- **focused** — the strip plus a detail box with the selected swarm's latest
+  activity (its own prompts, tool calls and results, newest at the bottom). A
+  swarm that has not started yet shows its task instead.
+- **full** — the conversation area becomes the selected swarm's activity, with
+  a header line: short id, state, age and token usage.
+
+In the focused and full views `↑`/`↓` (or `ctrl+p`/`ctrl+n`) move the
+selection between swarms and `esc` closes the panel. Everything else keeps
+going to the composer: you can type the next prompt, or `/swarm stop <id>`,
+while watching a worker.
+
 ## Requirements and limits
 
 - Swarm sessions write files, so they are refused in `read-only` mode. A swarm

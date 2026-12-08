@@ -100,6 +100,7 @@ pub const help_keys =
     \\  /                  command menu: type to filter, ↑↓ move, tab complete, enter run
     \\  ↑ ↓                move between lines, then through earlier prompts
     \\  pgup pgdn, wheel   scroll the conversation          ctrl+o   full tool output and thinking
+    \\  ctrl+g             swarm panel: strip → focused → full page (↑↓ pick a swarm, esc closes)
     \\  shift+tab          cycle the permission mode: ask → auto → read-only
     \\  ctrl+c             clear the draft · cancel a running turn · twice to exit
     \\  esc esc            clear the draft, or cancel a running turn

@@ -293,6 +293,8 @@ pub const Key = union(enum) {
     ctrl_z,
     ctrl_p,
     ctrl_o,
+    /// Ctrl+G: the swarm panel (off → focused → full page).
+    ctrl_g,
     /// Ctrl+V: paste an image from the clipboard.
     ctrl_v,
     page_up,
@@ -368,6 +370,7 @@ pub const KeyReader = struct {
                 0x06 => .right,
                 0x10 => .ctrl_p,
                 0x0f => .ctrl_o,
+                0x07 => .ctrl_g,
                 0x16 => .ctrl_v,
                 0x0e => .down,
                 0x03 => .ctrl_c,
@@ -643,6 +646,7 @@ pub const KeyReader = struct {
                 'd' => .ctrl_d,
                 'e' => .end,
                 'f' => .right,
+                'g' => .ctrl_g,
                 'h' => .backspace,
                 'i' => .tab,
                 'j' => .newline,
@@ -887,7 +891,7 @@ test "key decoding" {
     // a tty that never has input: every decode works on fed bytes only
     var kr: KeyReader = .{ .tty = undefined, .gpa = gpa };
     defer kr.deinit();
-    kr.feed("a\x1b[A\x1b[1;5C\x1b[Z\x1b[3~\x1b[<0;5;7M\x1b[<65;1;1M\x1b[200~x\ry\x1b[201~é\x03");
+    kr.feed("a\x1b[A\x1b[1;5C\x1b[Z\x1b[3~\x1b[<0;5;7M\x1b[<65;1;1M\x1b[200~x\ry\x1b[201~é\x03\x07");
     try std.testing.expectEqual(@as(u21, 'a'), kr.next(0).rune);
     try std.testing.expect(kr.next(0) == .up);
     try std.testing.expect(kr.next(0) == .word_right);
@@ -899,6 +903,7 @@ test "key decoding" {
     try std.testing.expectEqualStrings("x\ry", kr.next(0).paste);
     try std.testing.expectEqual(@as(u21, 'é'), kr.next(0).rune);
     try std.testing.expect(kr.next(0) == .ctrl_c);
+    try std.testing.expect(kr.next(0) == .ctrl_g);
 }
 
 test "kitty csi-u keypad keys" {
@@ -1003,11 +1008,12 @@ test "kitty csi-u standard keys, modifiers, printable runes, and release events"
     try std.testing.expect(kr.next(0) == .backspace);
 
     // Ctrl and Alt shortcuts (including base-layout key & NumLock; Ctrl+Shift ignored)
-    kr.feed("\x1b[99;5u\x1b[1089::99;5u\x1b[99;133u\x1b[99;6u\x1b[119;5u\x1b[98;3u\x1b[102;3u\x1b[100;3u");
+    kr.feed("\x1b[99;5u\x1b[1089::99;5u\x1b[99;133u\x1b[99;6u\x1b[103;5u\x1b[119;5u\x1b[98;3u\x1b[102;3u\x1b[100;3u");
     try std.testing.expect(kr.next(0) == .ctrl_c);
     try std.testing.expect(kr.next(0) == .ctrl_c);
     try std.testing.expect(kr.next(0) == .ctrl_c);
     try std.testing.expect(kr.next(0) == .none);
+    try std.testing.expect(kr.next(0) == .ctrl_g);
     try std.testing.expect(kr.next(0) == .word_backspace);
     try std.testing.expect(kr.next(0) == .word_left);
     try std.testing.expect(kr.next(0) == .word_right);

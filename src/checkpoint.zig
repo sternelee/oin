@@ -187,6 +187,24 @@ pub fn eventSummary(a: Allocator, ev: Event, max: usize) []const u8 {
     return util.firstLine(ev.payload, max);
 }
 
+/// The last `max` activity lines of a session, oldest first, each at most
+/// `width` columns (for live views of a session that is still running).
+/// Bookkeeping events (spawns, reports, tool activation) are skipped.
+pub fn tailLines(a: Allocator, store: *Store, sid: []const u8, max: usize, width: usize) Error![]const []const u8 {
+    const eql = std.mem.eql;
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (try store.allEvents(a, sid)) |ev| {
+        const k = ev.kind;
+        if (!eql(u8, k, "user") and !eql(u8, k, "steer") and !eql(u8, k, "assistant") and
+            !eql(u8, k, "tool_result") and !eql(u8, k, "compaction")) continue;
+        const line = util.trimSpace(eventSummary(a, ev, width));
+        if (line.len == 0) continue;
+        try lines.append(a, line);
+    }
+    const items = lines.items;
+    return if (items.len > max) items[items.len - max ..] else items;
+}
+
 /// The random suffix of an event id: unique enough to type, accepted by `oi rewind`.
 pub fn shortId(id: []const u8) []const u8 {
     return id[id.len -| 8..];

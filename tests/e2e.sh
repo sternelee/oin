@@ -1151,6 +1151,99 @@ check "clicking the scrollbar track scrolls there" 'grep -q "^scrollbar-jumped" 
 check "clicking the status bar mode opens its picker" 'grep -q "^footer-picker" <<<"$out"' "$out"
 check "ctrl+d exits cleanly" 'grep -q "^exit 0" <<<"$out"' "$out"
 check "the picked mode survives a restart" 'grep -q "^restarted-in-auto" <<<"$out" && grep -q "\"permission_mode\": \"auto\"" "$T/config/oi/config.json"' "$out"
+# The swarm panel: with a worker alive (its second read is delayed), the strip
+# above the input box lists it; ctrl+g focuses it (the detail box tails its
+# live activity, typing still reaches the composer), a second ctrl+g shows the
+# full page, esc closes the panel. A separate pty run: the block above may
+# leave its child behind on hosts where the exit-path drain blocks.
+mock swui <<'EOF'
+{"agent":"swarm","tool":"read","input":{"path":"notes.txt"}}
+{"agent":"swarm","tool":"read","input":{"path":"notes.txt"},"delay_ms":4000}
+{"agent":"swarm","text":"read it twice"}
+{"text":"PARENT SAW THE REPORT"}
+EOF
+out=$(cd "$W" && OI_MOCK_SCRIPT="$T/swui.jsonl" timeout 60 env -u WAYLAND_DISPLAY -u DISPLAY python3 -I - "$OI" <<'EOF' 2>&1
+import codecs, fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata
+W, H = 100, 30
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1], "--yolo"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
+cells = [[(" ", False)] * W for _ in range(H)]
+cx = cy = 0; pend = ""; dec = codecs.getincrementaldecoder("utf-8")("replace")
+def feed(data):
+    global cx, cy, pend, cells
+    t = pend + dec.decode(data); pend = ""; i = 0
+    while i < len(t):
+        ch = t[i]
+        if t.startswith("\x1b]", i):  # OSC
+            j = t.find("\x07", i)
+            if j < 0: pend = t[i:]; return
+            i = j + 1; continue
+        if ch == "\x1b":
+            m = re.compile(r"\x1b\[([0-9;?<]*)([@-~])").match(t, i)
+            if not m:
+                if len(t) - i < 32: pend = t[i:]; return
+                i += 1; continue
+            ps, f = m.group(1), m.group(2); i = m.end()
+            if f == "H":
+                r, _, c = ps.partition(";"); cy, cx = int(r or 1) - 1, int(c or 1) - 1
+            elif f == "J" and ps == "2":
+                cells = [[(" ", False)] * W for _ in range(H)]
+            continue
+        i += 1
+        if ch in "\r\n" or ord(ch) < 32: continue
+        if 0 <= cy < H and 0 <= cx < W: cells[cy][cx] = (ch, False)
+        cx += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+def screen(): return "\n".join("".join(c for c, _ in row) for row in cells)
+def until(s, t=10):
+    end = time.time() + t
+    while s not in screen() and time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try: feed(os.read(fd, 65536))
+            except OSError: break
+    assert s in screen(), s + "\n" + screen()
+open("notes.txt", "w").write("swarm-tail-marker\n")
+until("type / for commands")
+os.write(fd, b"/swarm read notes.txt\r")
+until("1/1 active · ctrl+g")
+m = re.search(r"swarm (s_\w+) started", screen())
+assert m, screen()
+sid = m.group(1)
+strip = next(r for r in map(lambda row: "".join(c for c, _ in row), cells) if "active · ctrl+g" in r)
+assert sid in strip, strip
+print("swarm-strip-ok")
+os.write(fd, b"\x07")  # ctrl+g: focused
+until("swarm-tail-marker", 20)
+until("ctrl+g full")
+os.write(fd, b"zzz")
+until("zzz")
+os.write(fd, b"\x15")  # ctrl+u clears the draft
+print("swarm-focus-ok")
+os.write(fd, b"\x07")  # ctrl+g: full page
+until("ctrl+g back")  # the full page's status hint
+hdr = re.search(r"swarm s_\w+ · (running|done) · \d+[smh]( · \S+/\S+ tok)?", screen())
+assert hdr and "swarm-tail-marker" in screen(), screen()
+print("swarm-full-ok")
+os.write(fd, b"\x1b")
+until("started")
+print("swarm-esc-ok")
+until("PARENT SAW THE REPORT", 25)
+until("0/1 active", 25)
+os.write(fd, b"\x04")
+while True:
+    try:
+        d = os.read(fd, 65536)
+        if not d: break
+    except OSError:
+        break
+_, status = os.waitpid(pid, 0)
+print("swarm-exit", os.waitstatus_to_exitcode(status))
+EOF
+)
+check "UI: the swarm strip lists a running worker and the ctrl+g hint" 'grep -q "^swarm-strip-ok" <<<"$out"' "$out"
+check "UI: ctrl+g focuses a swarm and tails its live activity, typing still reaches the composer" 'grep -q "^swarm-focus-ok" <<<"$out"' "$out"
+check "UI: a second ctrl+g goes full page and esc returns to the transcript" 'grep -q "^swarm-full-ok" <<<"$out" && grep -q "^swarm-esc-ok" <<<"$out" && grep -q "^swarm-exit 0" <<<"$out"' "$out"
 W="$T/w-model"; mkdir -p "$W"
 out=$(cd "$W" && printf '/model deepseek/deepseek-v4-pro\n/effort max\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1 \
 	&& printf '/status\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1)
