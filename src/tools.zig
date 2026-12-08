@@ -34,6 +34,8 @@ pub const Output = struct {
     is_error: bool = false,
     /// Images for the model (read of an image file, web_fetch of an image).
     images: []const media.Image = &.{},
+    /// Non-image native media for the model (PDF, audio).
+    attachments: []const media.Attachment = &.{},
     change: ?FileChange = null,
     /// A text read's canonical path and full-content hash, used by shared
     /// workspace sessions to notice a peer changing the file under them.
@@ -62,7 +64,7 @@ const read_budget = max_output - 1024;
 /// cached prefix and must not change mid-session).
 pub const schema =
     \\[
-    \\{"name":"read","description":"Read a text file (returns numbered lines), view an image file (PNG, JPEG, GIF, WebP), or list a directory. Use offset/limit (1-based lines) for large files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}},
+    \\{"name":"read","description":"Read a text file (returns numbered lines), view an image, PDF or audio file, or list a directory. Use offset/limit (1-based lines) for large files.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}},
     \\{"name":"write","description":"Create or overwrite a file with the given content. Parent directories are created.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
     \\{"name":"edit","description":"Replace an exact string in a file. old_string must match exactly once unless replace_all is true. Read the file first.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}},
     \\{"name":"bash","description":"Run a shell command in the workspace. Returns combined stdout/stderr and the exit code. When the OS sandbox is on (see <env>), writes are limited to the workspace and temp dirs: list any other existing directory the command must write to in write_paths (the call is then reviewed like a write there). Set run_in_background for servers and watchers: it returns a shell id at once; read its output with bash_output and stop it with bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"},"run_in_background":{"type":"boolean"},"write_paths":{"type":"array","items":{"type":"string"},"description":"directories outside the workspace the command writes to"}},"required":["command"]}}
@@ -85,11 +87,17 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
 
     const data = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
     if (media.sniff(data)) |fmt| {
-        const img = media.fromBytes(a, data) catch |x| return Output.err(a, "cannot show {s}: {s}", .{ p, media.describeError(x) });
-        const imgs = a.alloc(media.Image, 1) catch return .{ .content = "out of memory", .is_error = true };
-        imgs[0] = img;
-        const dims = if (media.dimensions(fmt, data)) |d| std.fmt.allocPrint(a, ", {d}x{d}", .{ d.width, d.height }) catch "" else "";
-        return .{ .content = std.fmt.allocPrint(a, "[{s} image {s}, {d} bytes{s}]", .{ fmt.mediaType(), p, data.len, dims }) catch "", .images = imgs };
+        const att = media.mediaFromBytes(a, data, util.basename(p)) catch |x| return Output.err(a, "cannot show {s}: {s}", .{ p, media.describeError(x) });
+        const list = a.alloc(media.Attachment, 1) catch return .{ .content = "out of memory", .is_error = true };
+        list[0] = att;
+        switch (fmt.kind()) {
+            .image => {
+                const dims = if (media.dimensions(fmt, data)) |d| std.fmt.allocPrint(a, ", {d}x{d}", .{ d.width, d.height }) catch "" else "";
+                return .{ .content = std.fmt.allocPrint(a, "[{s} image {s}, {d} bytes{s}]", .{ fmt.mediaType(), p, data.len, dims }) catch "", .images = list };
+            },
+            .document => return .{ .content = std.fmt.allocPrint(a, "[{s} document {s}, {d} bytes]", .{ fmt.mediaType(), p, data.len }) catch "", .attachments = list },
+            .audio => return .{ .content = std.fmt.allocPrint(a, "[{s} audio {s}, {d} bytes]", .{ fmt.mediaType(), p, data.len }) catch "", .attachments = list },
+        }
     }
     if (std.mem.findScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
         return Output.err(a, "{s} looks like a binary file ({d} bytes); not shown", .{ p, data.len });

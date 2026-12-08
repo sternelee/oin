@@ -778,8 +778,9 @@ fn toolsDone(t: *Turn) void {
         // sub-agent results carry the child session and its usage
         if (json.str(v, "child").len > 0) payload.print(a, ",\"child\":{f}", .{json.fmtString(json.str(v, "child"))}) catch {};
         if (json.get(v, "usage")) |u| payload.print(a, ",\"usage\":{f}", .{json.fmtValue(u)}) catch {};
-        // images for the model; file snapshots for rewinding the workspace
+        // images and attachments for the model; file snapshots for rewinding the workspace
         if (json.arr(v, "images").len > 0) payload.print(a, ",\"images\":{f}", .{json.fmtValue(json.get(v, "images").?)}) catch {};
+        if (json.arr(v, "attachments").len > 0) payload.print(a, ",\"attachments\":{f}", .{json.fmtValue(json.get(v, "attachments").?)}) catch {};
         if (json.arr(v, "files").len > 0) payload.print(a, ",\"files\":{f}", .{json.fmtValue(json.get(v, "files").?)}) catch {};
         payload.append(a, '}') catch {};
         _ = k.store.append(a, s.sid, "tool_result", payload.items, .{ .tainted = true }) catch {};

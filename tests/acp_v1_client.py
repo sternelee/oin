@@ -48,6 +48,7 @@ print("v0 initialize:", r["error"]["code"], r["error"]["data"])
 r = c.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}, "clientInfo": {"name": "t", "version": "0"}})
 res = r["result"]; caps = res["agentCapabilities"]
 print("initialize:", res["protocolVersion"], res["agentInfo"]["name"], caps["loadSession"], caps["promptCapabilities"]["image"], sorted(caps["sessionCapabilities"]), [(m["id"], m.get("type")) for m in res["authMethods"]])
+assert caps["promptCapabilities"]["audio"] is True, caps["promptCapabilities"]
 r = c.call("authenticate", {"methodId": "oi"})
 print("authenticate:", r["result"], "| bad:", c.call("authenticate", {"methodId": "none"})["error"]["code"], c.call("authenticate", {"methodId": "login-codex"})["error"]["code"], c.call("authenticate", {})["error"]["code"])
 start = len(c.log)

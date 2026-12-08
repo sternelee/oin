@@ -415,11 +415,20 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
                 }
             }
             var why: []const u8 = "";
-            const blocks = agent.imageBlocks(a, json.arr(v, "images"), &why) catch |e| {
+            var blocks = json.emptyArray(a);
+            const img_blocks = agent.imageBlocks(a, json.arr(v, "images"), &why) catch |e| {
                 cmd.status = 400;
                 cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(if (e == error.Invalid) why else "out of memory")});
                 return false;
             };
+            for (json.items(img_blocks)) |b| try json.push(&blocks, b);
+            const file_blocks = agent.fileBlocks(k, a, json.arr(v, "files"), &why) catch |e| {
+                cmd.status = 400;
+                cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(if (e == error.Invalid) why else "out of memory")});
+                return false;
+            };
+            for (json.items(file_blocks)) |b| try json.push(&blocks, b);
+            const prompt_blocks: json.Value = if (json.items(blocks).len > 0) blocks else .null;
             // per-turn effort and fast mode (default: the configured ones)
             const effort = json.str(v, "effort");
             if (effort.len > 0) for (config.effort_levels) |l| {
@@ -433,7 +442,7 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
             const wait = json.boolean(v, "wait");
             const run_state = try gpa.create(Running);
             run_state.* = .{ .srv = srv, .cmd = if (wait) cmd else null, .sid = try gpa.dupe(u8, info.id), .model = try model.ref(gpa) };
-            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model, .effort = if (effort.len > 0) effort else null, .fast = fast, .blocks = blocks }, .init(run_state, Running.done)) catch |e| {
+            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model, .effort = if (effort.len > 0) effort else null, .fast = fast, .blocks = prompt_blocks }, .init(run_state, Running.done)) catch |e| {
                 gpa.free(run_state.sid);
                 gpa.free(run_state.model);
                 gpa.destroy(run_state);
@@ -868,7 +877,9 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
         if (get and eql(u8, sub, "checkpoint")) return command(srv, request, .{ .kind = .@"export", .sid = sid }, 200);
         if (post and eql(u8, sub, "prompt")) {
             const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
-            if (json.str(v, "text").len == 0) return respondJson(request, 400, "{\"error\":\"text is required\"}");
+            if (json.str(v, "text").len == 0 and json.arr(v, "images").len == 0 and json.arr(v, "files").len == 0) {
+                return respondJson(request, 400, "{\"error\":\"text is required\"}");
+            }
             return command(srv, request, .{ .kind = .prompt, .sid = sid, .arg = req.body }, 200);
         }
         if (post and eql(u8, sub, "cancel")) return command(srv, request, .{ .kind = .cancel, .sid = sid }, 202);
@@ -1366,7 +1377,7 @@ test isLoopbackHost {
 pub const openapi_spec =
     \\{
     \\  "openapi": "3.1.0",
-    \\  "info": {"title": "oi agent harness", "version": "0.1.18", "description": "Local daemon driving the oi session engine. With a token (--token, OI_SERVE_TOKEN, or --host), all routes except /health require Authorization: Bearer <token>; GET /health says whether one is needed. Requests from other websites (Origin) are refused."},
+    \\  "info": {"title": "oi agent harness", "version": "0.1.19", "description": "Local daemon driving the oi session engine. With a token (--token, OI_SERVE_TOKEN, or --host), all routes except /health require Authorization: Bearer <token>; GET /health says whether one is needed. Requests from other websites (Origin) are refused."},
     \\  "servers": [{"url": "http://127.0.0.1:4096"}],
     \\  "components": {
     \\    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
@@ -1389,7 +1400,7 @@ pub const openapi_spec =
     \\    },
     \\    "/session/{id}": {"get": {"summary": "Session with its current branch (root to head)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "session", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/Session"}, {"type": "object", "properties": {"path": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}}}}]}}}}, "404": {"description": "not found"}}}},
     \\    "/session/{id}/tree": {"get": {"summary": "Event tree (text)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "tree", "content": {"text/plain": {}}}}}},
-    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn (slash commands and @-mentions in the text are expanded). Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "reasoning effort for this turn, clamped to what the model accepts; defaults to the configured one"}, "fast": {"type": "boolean", "description": "fast mode (faster output at premium pricing) where the model has it; defaults to the configured setting"}, "wait": {"type": "boolean", "default": false}, "images": {"type": "array", "description": "images sent with the text (PNG, JPEG, GIF, WebP; at most 5 MB each)", "items": {"type": "object", "required": ["media_type", "data"], "properties": {"media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text, unknown model or invalid image"}, "409": {"description": "a turn is already running on this session"}}}},
+    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn (slash commands and @-mentions in the text are expanded). Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "reasoning effort for this turn, clamped to what the model accepts; defaults to the configured one"}, "fast": {"type": "boolean", "description": "fast mode (faster output at premium pricing) where the model has it; defaults to the configured setting"}, "wait": {"type": "boolean", "default": false}, "images": {"type": "array", "description": "images sent with the text (PNG, JPEG, GIF, WebP; at most 5 MB each)", "items": {"type": "object", "required": ["media_type", "data"], "properties": {"media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}, "files": {"type": "array", "description": "any files sent with the text (text, images, PDF, audio, or arbitrary binaries up to 32 MB each)", "items": {"type": "object", "required": ["data"], "properties": {"name": {"type": "string"}, "media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text, unknown model or invalid attachment"}, "409": {"description": "a turn is already running on this session"}}}},
     \\    "/session/{id}/cancel": {"post": {"summary": "Cancel this session's running turn and the sub-agents it waits on (background sub-agents keep running)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"202": {"description": "cancelling"}, "409": {"description": "no turn is running"}}}},
     \\    "/session/{id}/children": {"get": {"summary": "The sub-agent sessions this session started", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "children", "content": {"application/json": {"schema": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/components/schemas/Child"}}}}}}}}}},
     \\    "/session/{id}/swarm": {"post": {"summary": "Start a swarm: a temporary parallel session in this working tree and branch. Returns 202 at once, also while a turn runs; several may run at once, and its report joins the conversation when it finishes.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["task"], "properties": {"task": {"type": "string"}}}}}}, "responses": {"202": {"description": "{text, swarms, queued}"}, "400": {"description": "missing task"}, "404": {"description": "no such session"}, "409": {"description": "read-only mode"}}}},

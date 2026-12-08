@@ -94,6 +94,8 @@ pub const Model = struct {
     efforts: []const []const u8 = &.{},
     temperature: bool = true,
     images: bool = false,
+    pdf: bool = false,
+    audio: bool = false,
     cost: Cost = .{},
     /// The service tier that runs it faster on this provider ("fast",
     /// "priority"; "" = none).
@@ -418,6 +420,8 @@ fn modelFromJson(a: Allocator, p: *Provider, mid_in: []const u8, mv: json.Value)
         .efforts = try strings(a, json.arr(mv, "efforts")),
         .temperature = json.boolOr(mv, "temperature", true),
         .images = json.boolean(mv, "images"),
+        .pdf = json.boolean(mv, "pdf"),
+        .audio = json.boolean(mv, "audio"),
         .cost = if (json.get(mv, "cost")) |c| Cost.fromJson(c) else .{},
     };
     m.reasoning = json.boolean(mv, "reasoning") or m.efforts.len > 0;
@@ -429,6 +433,17 @@ fn modelFromJson(a: Allocator, p: *Provider, mid_in: []const u8, mv: json.Value)
     // a gateway may serve a model over another API (OpenCode Zen)
     if (json.str(mv, "api").len > 0) m.api = WireApi.fromName(json.str(mv, "api"));
     if (json.str(mv, "base_url").len > 0) m.base_url = try a.dupe(u8, std.mem.trimEnd(u8, json.str(mv, "base_url"), "/"));
+    // Older cached catalogs only list `images`: infer PDF/audio for native multimodal APIs when omitted.
+    if (json.get(mv, "pdf") == null and m.images) {
+        if (m.api == .anthropic_messages or m.api == .google_generative or
+            (m.api == .openai_responses and (std.mem.eql(u8, p.id, "openai") or std.mem.eql(u8, p.id, "codex"))))
+        {
+            m.pdf = true;
+        }
+    }
+    if (json.get(mv, "audio") == null and m.images and m.api == .google_generative) {
+        m.audio = true;
+    }
     return m;
 }
 
@@ -567,18 +582,18 @@ pub fn refresh(k: *Kernel) RefreshError!void {
 const builtin_snapshot =
     \\{
     \\ "anthropic": {"name":"Anthropic","api":"anthropic-messages","base_url":"https://api.anthropic.com/v1","env":["ANTHROPIC_API_KEY"],"models":{
-    \\   "claude-opus-5-5":   {"name":"Claude Opus 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5},"fast":{"tier":"fast","factor":2}},
-    \\   "claude-fable-5-2":  {"name":"Claude Fable 5.2","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"cost":{"input":8,"output":40,"cache_read":0.2,"cache_write":10},"fast":{"tier":"fast","factor":2}},
-    \\   "claude-sonnet-5-5": {"name":"Claude Sonnet 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5}},
-    \\   "claude-haiku-5-5":  {"name":"Claude Haiku 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"cost":{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125}}}},
+    \\   "claude-opus-5-5":   {"name":"Claude Opus 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"pdf":true,"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5},"fast":{"tier":"fast","factor":2}},
+    \\   "claude-fable-5-2":  {"name":"Claude Fable 5.2","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"pdf":true,"cost":{"input":8,"output":40,"cache_read":0.2,"cache_write":10},"fast":{"tier":"fast","factor":2}},
+    \\   "claude-sonnet-5-5": {"name":"Claude Sonnet 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"pdf":true,"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5}},
+    \\   "claude-haiku-5-5":  {"name":"Claude Haiku 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"pdf":true,"cost":{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125}}}},
     \\ "openai": {"name":"OpenAI","api":"openai-responses","base_url":"https://api.openai.com/v1","env":["OPENAI_API_KEY"],"models":{
-    \\   "gpt-6.2-sol":   {"name":"GPT-6.2 Sol","context":1050000,"max_output":128000,"efforts":["none","low","medium","high","xhigh","max"],"images":true,"fast":{"tier":"priority","factor":2}},
-    \\   "gpt-6.1-terra": {"name":"GPT-6.1 Terra","context":400000,"max_output":128000,"efforts":["none","low","medium","high","xhigh"],"images":true,"fast":{"tier":"priority","factor":2}}}},
+    \\   "gpt-6.2-sol":   {"name":"GPT-6.2 Sol","context":1050000,"max_output":128000,"efforts":["none","low","medium","high","xhigh","max"],"images":true,"pdf":true,"fast":{"tier":"priority","factor":2}},
+    \\   "gpt-6.1-terra": {"name":"GPT-6.1 Terra","context":400000,"max_output":128000,"efforts":["none","low","medium","high","xhigh"],"images":true,"pdf":true,"fast":{"tier":"priority","factor":2}}}},
     \\ "google": {"name":"Google","api":"google-generative-ai","base_url":"https://generativelanguage.googleapis.com/v1beta","env":["GEMINI_API_KEY","GOOGLE_API_KEY","GOOGLE_GENERATIVE_AI_API_KEY"],"models":{
-    \\   "gemini-pro-latest":   {"name":"Gemini Pro (latest)","context":1048576,"max_output":65536,"efforts":["low","medium","high"],"images":true},
-    \\   "gemini-flash-latest": {"name":"Gemini Flash (latest)","context":1048576,"max_output":65536,"efforts":["minimal","low","medium","high"],"images":true}}},
+    \\   "gemini-pro-latest":   {"name":"Gemini Pro (latest)","context":1048576,"max_output":65536,"efforts":["low","medium","high"],"images":true,"pdf":true,"audio":true},
+    \\   "gemini-flash-latest": {"name":"Gemini Flash (latest)","context":1048576,"max_output":65536,"efforts":["minimal","low","medium","high"],"images":true,"pdf":true,"audio":true}}},
     \\ "opencode": {"name":"OpenCode Zen","api":"openai-responses","base_url":"https://opencode.ai/inference/openai/v1","env":["OPENCODE_API_KEY"],"models":{
-    \\   "claude-opus-5-5": {"name":"Claude Opus 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5},"fast":{"tier":"fast","factor":2},"api":"anthropic-messages","base_url":"https://opencode.ai/inference/anthropic/v1"}}},
+    \\   "claude-opus-5-5": {"name":"Claude Opus 5.5","context":1000000,"max_output":128000,"efforts":["low","medium","high","xhigh","max"],"temperature":false,"images":true,"pdf":true,"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5},"fast":{"tier":"fast","factor":2},"api":"anthropic-messages","base_url":"https://opencode.ai/inference/anthropic/v1"}}},
     \\ "deepseek": {"name":"DeepSeek","api":"openai-completions","base_url":"https://api.deepseek.com","env":["DEEPSEEK_API_KEY"],"models":{
     \\   "deepseek-flash":  {"name":"DeepSeek V4.1 Flash","context":1000000,"max_output":384000,"efforts":["low","high","max"],"temperature":false,"images":true,"cost":{"input":0.3,"output":1.2,"cache_read":0.006}},
     \\   "deepseek-v4-pro": {"name":"DeepSeek V4 Pro","context":1000000,"max_output":384000,"efforts":["low","high","max"],"temperature":false,"cost":{"input":1.32,"output":3.96,"cache_read":0.044}}}},

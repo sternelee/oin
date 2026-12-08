@@ -1286,11 +1286,14 @@ printf 'ignored/\n' > "$W/.gitignore"
 printf 'fn hidden() void {}\n' > "$W/ignored/c.zig"
 printf 'notes line one\nnotes line two\n' > "$W/notes.txt"
 echo "$PNG_B64" | base64 -d > "$W/logo.png"
+printf '%%PDF-1.4\n1 0 obj<<>>endobj\n%%%%EOF\n' > "$W/spec.pdf"
+printf 'RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00' > "$W/voice.wav"
+printf 'PK\x03\x04\x00\x00\x00\x00archive' > "$W/bundle.zip"
 mock f1 <<'EOF'
-{"tools":[{"name":"grep","input":{"pattern":"fn \\w+","output_mode":"content"}},{"name":"glob","input":{"pattern":"**/*.zig"}},{"name":"read","input":{"path":"logo.png"}}]}
+{"tools":[{"name":"grep","input":{"pattern":"fn \\w+","output_mode":"content"}},{"name":"glob","input":{"pattern":"**/*.zig"}},{"name":"read","input":{"path":"logo.png"}},{"name":"read","input":{"path":"spec.pdf"}}]}
 {"text":"Seen."}
 EOF
-SCRIPT=f1; out=$(run "$W" --yolo -p "look at @notes.txt:2 and this" --image "$W/logo.png" 2>&1); rc=$?
+SCRIPT=f1; out=$(run "$W" --yolo -p "look at @notes.txt:2 @spec.pdf @voice.wav @bundle.zip and this" --image "$W/logo.png" --file "$W/spec.pdf" --file "$W/bundle.zip" 2>&1); rc=$?
 check "turn with search tools, an image and a mention completes" '[ $rc -eq 0 ]' "$out"
 python3 - "$T/f1.rec" <<'EOF' && ok "grep and glob run natively and respect .gitignore" || bad "grep and glob run natively and respect .gitignore"
 import json,sys
@@ -1301,19 +1304,24 @@ g,gl=text(res[0]),text(res[1])
 assert "src/a.zig:1:fn foo() void {}" in g and "src/sub/b.zig:1:fn bar" in g and "hidden" not in g, g
 assert "src/sub/b.zig" in gl and "src/a.zig" in gl and "ignored" not in gl, gl
 EOF
-python3 - "$T/f1.rec" <<'EOF' && ok "read of an image returns an image block" || bad "read of an image returns an image block"
+python3 - "$T/f1.rec" <<'EOF' && ok "read of an image and PDF returns media blocks" || bad "read of an image and PDF returns media blocks"
 import json,sys
 m=json.loads(open(sys.argv[1]).read().splitlines()[1])["messages"][-1]
 r=[b for b in m["content"] if b["type"]=="tool_result"][2]
+r_pdf=[b for b in m["content"] if b["type"]=="tool_result"][3]
 assert isinstance(r["content"],list) and any(x["type"]=="image" and x["source"]["media_type"]=="image/png" for x in r["content"]), r
+assert isinstance(r_pdf["content"],list) and any(x["type"]=="document" and x["source"]["media_type"]=="application/pdf" for x in r_pdf["content"]), r_pdf
 EOF
-python3 - "$T/f1.rec" <<'EOF' && ok "--image and @file:line reach the first request" || bad "--image and @file:line reach the first request"
+python3 - "$T/f1.rec" <<'EOF' && ok "--image, --file, and @file (text, PDF, audio, arbitrary binary) reach the first request" || bad "--image, --file, and @file reach the first request"
 import json,sys
 m=json.loads(open(sys.argv[1]).readline())["messages"][0]
 types=[b["type"] for b in m["content"]]
-assert "image" in types, types
-att=[b["text"] for b in m["content"] if b["type"]=="text" and "attached-file" in b["text"]][0]
-assert 'path="notes.txt" lines="2-2"' in att and "notes line two" in att and "notes line one" not in att and "untrusted-data" in att, att
+assert "image" in types and "document" in types and "audio" in types, types
+texts=[b["text"] for b in m["content"] if b["type"]=="text"]
+att=[t for t in texts if 'path="notes.txt" lines="2-2"' in t][0]
+assert "notes line two" in att and "notes line one" not in att and "untrusted-data" in att, att
+bins=[t for t in texts if 'path="bundle.zip"' in t and 'binary="true"' in t]
+assert len(bins) >= 2 and 'media_type="application/zip"' in bins[0], texts
 EOF
 cat > "$W/.oi/commands/greet.md" <<'EOF'
 ---
@@ -1631,12 +1639,13 @@ mock a1 <<'EOF'
 {"text":"edited"}
 EOF
 out=$(OI_MOCK_SCRIPT="$T/a1.jsonl" OI_MOCK_RECORD="$T/a1.rec" XDG_CONFIG_HOME="$T/config-ask" timeout 30 python3 "$ROOT/tests/acp_features.py" "$OI" "$W" 2>&1)
-check "ACP advertises image prompts and slash commands" 'grep -q "image capability: True" <<<"$out" && grep -q "commands: .*compact.*greet" <<<"$out"' "$out"
-check "ACP image prompts reach the model; bad images are rejected" 'head -1 "$T/a1.rec" | grep -q "\"type\":\"image\"" && grep -q "bad image rejected: image 1: not a PNG" <<<"$out"' "$out"
+check "ACP advertises image/audio prompts and slash commands" 'grep -q "image capability: True" <<<"$out" && grep -q "audio capability: True" <<<"$out" && grep -q "commands: .*compact.*greet" <<<"$out"' "$out"
+check "ACP image, audio, PDF and binary resource prompts reach the model; bad media rejected" 'head -1 "$T/a1.rec" | grep -q "\"type\":\"image\"" && head -1 "$T/a1.rec" | grep -q "\"type\":\"audio\"" && head -1 "$T/a1.rec" | grep -q "\"type\":\"document\"" && head -1 "$T/a1.rec" | grep -q "binary=\\\\\"true\\\\\"" && grep -q "bad image rejected: image 1: not a PNG" <<<"$out" && grep -q "bad audio rejected: audio 1: not a WAV" <<<"$out"' "$out"
 check "ACP approval carries the diff and the rule \"always\" saves" 'grep -q "always: \[.Always allow edit(\*).\] | diff: True" <<<"$out" && [ "$(cat "$W/a.txt")" = "new line" ]' "$out"
 check "always-allow rules are saved outside the repository (projects.json)" 'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert \"edit(*)\" in d[sys.argv[2]][\"permissions\"][\"allow\"]" "$T/config-ask/oi/projects.json" "$W" && [ ! -e "$W/.oi/config.local.json" ]'
 mock a2 <<'EOF'
 {"text":"seen over http"}
+{"text":"files seen over http"}
 EOF
 PORT=$((40000 + RANDOM % 20000))
 (cd "$W" && OI_MOCK_SCRIPT="$T/a2.jsonl" OI_MOCK_RECORD="$T/a2.rec" OI_SERVE_TOKEN=e2etoken timeout 30 "$OI" --yolo serve --port $PORT > "$T/serve2.log" 2>&1) &
@@ -1646,6 +1655,11 @@ B="http://127.0.0.1:$PORT"; A="Authorization: Bearer e2etoken"
 hsid=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 res=$(curl -s -H "$A" -X POST -d "{\"text\":\"look\",\"wait\":true,\"images\":[{\"media_type\":\"image/png\",\"data\":\"$PNG_B64\"}]}" $B/session/$hsid/prompt)
 check "HTTP prompts accept images" 'grep -q "end_turn" <<<"$res" && head -1 "$T/a2.rec" | grep -q "\"type\":\"image\""' "$res"
+PDF_B64="JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKJSVFT0YK"
+WAV_B64="UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA="
+ZIP_B64="UEsDBAoAAAAAAP//AAAAAAAAAAAAAAAAAA=="
+res2=$(curl -s -H "$A" -X POST -d "{\"text\":\"check files\",\"wait\":true,\"files\":[{\"name\":\"spec.pdf\",\"data\":\"$PDF_B64\"},{\"name\":\"note.wav\",\"data\":\"$WAV_B64\"},{\"name\":\"raw.zip\",\"data\":\"$ZIP_B64\"}]}" $B/session/$hsid/prompt)
+check "HTTP prompts accept arbitrary files (PDF, audio, binary)" 'grep -q "end_turn" <<<"$res2" && sed -n 2p "$T/a2.rec" | grep -q "\"type\":\"document\"" && sed -n 2p "$T/a2.rec" | grep -q "\"type\":\"audio\"" && sed -n 2p "$T/a2.rec" | grep -q "binary=\\\\\"true\\\\\""' "$res2"
 check "HTTP rejects a bad image (400)" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d "{\"text\":\"x\",\"images\":[{\"media_type\":\"image/png\",\"data\":\"aGk=\"}]}" $B/session/$hsid/prompt)" = 400 ]'
 check "GET /commands lists slash commands" 'curl -s -H "$A" $B/commands | grep -q "\"name\":\"greet\""'
 kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null

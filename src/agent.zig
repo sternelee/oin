@@ -89,6 +89,114 @@ pub fn imageBlocks(a: Allocator, list: []const json.Value, why: *[]const u8) err
     return out;
 }
 
+/// Converts a client-supplied file payload (decoded bytes + optional base64)
+/// into a canonical content block:
+///   1. Native media (image, PDF, audio) within inline limits -> canonical media block.
+///   2. UTF-8 text within 1 MB -> framed `<attached-file>` text block.
+///   3. Any other binary or oversized file -> saved privately under
+///      `<data_dir>/uploads` and attached as a `<attached-file ... binary="true" />`
+///      reference so the agent can inspect it with tools.
+pub fn attachBytes(
+    a: Allocator,
+    io: Io,
+    data_dir: []const u8,
+    raw_name: []const u8,
+    declared_mt: []const u8,
+    raw: []const u8,
+    b64_in: ?[]const u8,
+) !json.Value {
+    const name = if (raw_name.len > 0) util.basename(raw_name) else "file";
+    if (media.sniff(raw)) |fmt| {
+        const fits = switch (fmt.kind()) {
+            .image => blk: {
+                if (raw.len > media.max_bytes) break :blk false;
+                if (media.dimensions(fmt, raw)) |sz| if (sz.width > media.max_side or sz.height > media.max_side) break :blk false;
+                break :blk true;
+            },
+            .document, .audio => raw.len <= media.max_file_bytes,
+        };
+        if (fits) {
+            const b64 = if (b64_in) |s| s else try media.encodeBase64(a, raw);
+            return media.block(a, .{ .media_type = fmt.mediaType(), .data = b64, .name = if (raw_name.len > 0) raw_name else "" });
+        }
+    }
+    if (media.isText(raw) and raw.len <= 1 << 20) {
+        const framed = try gate.taintWrap(a, try std.fmt.allocPrint(a, "file:{s}", .{name}), raw);
+        return json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "<attached-file name=\"{s}\">\n{s}\n</attached-file>", .{ name, framed }) });
+    }
+    const saved = try media.saveUpload(a, io, data_dir, name, raw);
+    const mt = if (media.sniff(raw)) |f| f.mediaType() else if (declared_mt.len > 0) media.essence(declared_mt) else media.mimeFromPath(saved.name);
+    return media.binaryRefBlock(a, saved.path, saved.name, mt, raw.len);
+}
+
+/// Canonical content blocks from client-supplied `files`
+/// ([{"name"?, "media_type"|"mimeType"?, "data"}]), accepting any file up to 32 MB.
+pub fn fileBlocks(k: *Kernel, a: Allocator, list: []const json.Value, why: *[]const u8) error{ OutOfMemory, Invalid }!json.Value {
+    if (list.len == 0) return .null;
+    var out = json.emptyArray(a);
+    for (list, 0..) |fv, i| {
+        const b64 = std.mem.trim(u8, json.str(fv, "data"), " \t\r\n");
+        if (b64.len == 0) {
+            why.* = std.fmt.allocPrint(a, "file {d}: data (base64) is required", .{i + 1}) catch "invalid file";
+            return error.Invalid;
+        }
+        const raw = media.decodeBase64(a, b64, media.max_upload_bytes) catch |e| {
+            why.* = std.fmt.allocPrint(a, "file {d}: {s}", .{ i + 1, if (e == error.TooLarge) "file is larger than 32 MB" else "invalid base64 data" }) catch "invalid file";
+            return error.Invalid;
+        };
+        const name = json.strOr(fv, "name", json.str(fv, "filename"));
+        const mt = json.strOr(fv, "media_type", json.str(fv, "mimeType"));
+        const blk = attachBytes(a, k.io, k.cfg.data_dir, name, mt, raw, b64) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                why.* = std.fmt.allocPrint(a, "file {d}: cannot save upload ({s})", .{ i + 1, @errorName(e) }) catch "upload failed";
+                return error.Invalid;
+            },
+        };
+        try json.push(&out, blk);
+    }
+    return out;
+}
+
+/// Attaches any local file (text, image, PDF, audio, directory, or arbitrary
+/// binary) as a canonical content block.
+pub fn attachLocalFile(a: Allocator, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, path_in: []const u8) !json.Value {
+    const abs = try gate.canonicalPath(a, io, env, cwd, path_in);
+    const st = try Io.Dir.cwd().statFile(io, abs, .{});
+    const rel = gate.relToCwd(cwd, abs);
+    if (st.kind == .directory) {
+        var input = json.emptyObject();
+        try input.object.put(a, "path", .{ .string = abs });
+        const r = tools.read(a, .{ .io = io, .env = env, .cwd = cwd }, input);
+        if (r.is_error) return error.AccessDenied;
+        const framed = try gate.taintWrap(a, try std.fmt.allocPrint(a, "file:{s}", .{rel}), r.content);
+        return json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "<attached-file path=\"{s}\">\n{s}\n</attached-file>", .{ rel, framed }) });
+    }
+    const size: usize = @intCast(st.size);
+    if (size > media.max_file_bytes) {
+        return media.binaryRefBlock(a, rel, util.basename(abs), media.mimeFromPath(abs), size);
+    }
+    const data = try Io.Dir.cwd().readFileAlloc(io, abs, a, .limited(media.max_file_bytes));
+    if (media.sniff(data)) |fmt| {
+        if (media.mediaFromBytes(a, data, rel)) |att| {
+            return media.block(a, att);
+        } else |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return media.binaryRefBlock(a, rel, util.basename(abs), fmt.mediaType(), data.len),
+        }
+    }
+    if (media.isText(data) and data.len <= 1 << 20) {
+        var input = json.emptyObject();
+        try input.object.put(a, "path", .{ .string = abs });
+        const r = tools.read(a, .{ .io = io, .env = env, .cwd = cwd }, input);
+        if (!r.is_error and r.content.len <= 1 << 20) {
+            const framed = try gate.taintWrap(a, try std.fmt.allocPrint(a, "file:{s}", .{rel}), r.content);
+            return json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "<attached-file path=\"{s}\">\n{s}\n</attached-file>", .{ rel, framed }) });
+        }
+    }
+    return media.binaryRefBlock(a, rel, util.basename(abs), media.mimeFromPath(abs), data.len);
+}
+
 /// Appends a human message and runs the loop until the model ends its
 /// turn, pumping the kernel meanwhile (other turns keep advancing).
 /// `stop_reason` and `err` are allocated in `a`.
@@ -342,6 +450,7 @@ const MsgBuilder = struct {
                 var blocks = json.emptyArray(b.a);
                 var blk = try resultBlock(b.a, id, json.str(v, "content"), json.boolean(v, "is_error"));
                 if (json.arr(v, "images").len > 0) try blk.object.put(b.a, "images", json.get(v, "images").?);
+                if (json.arr(v, "attachments").len > 0) try blk.object.put(b.a, "attachments", json.get(v, "attachments").?);
                 try json.push(&blocks, blk);
                 try b.push("user", blocks);
             }

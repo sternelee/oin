@@ -123,6 +123,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     if (req.cache_key.len > 0 and contains(m.base_url, "openrouter.ai")) {
         try w.header(a, "x-session-id", req.cache_key);
     }
+    try llm.openCodeSessionHeader(a, &w, m, req);
     return w;
 }
 
@@ -131,17 +132,17 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
 /// requires this).
 pub fn messages(a: Allocator, out: *json.Value, msgs_in: json.Value, m: catalog.Model, c: Compat) Allocator.Error!void {
     const src = try m.src(a);
-    const msgs = if (m.images) msgs_in else try media.withoutImages(a, msgs_in);
+    const msgs = try media.filterMedia(a, msgs_in, .{ .images = m.images, .pdf = m.pdf, .audio = if (m.audio) .wav_mp3 else .none });
     for (json.items(msgs)) |msg| {
         const role = json.str(msg, "role");
         if (eql(u8, role, "system")) continue; // tool additions: the full tool list is sent
         const same = llm.fromModel(msg, src);
         if (eql(u8, role, "user")) {
             var text: std.ArrayList(u8) = .empty;
-            // Images go in content parts. Tool messages are text-only, so
-            // images a tool returned follow its results as a user message.
-            var images = json.emptyArray(a);
-            var tool_images = json.emptyArray(a);
+            // Media goes in content parts. Tool messages are text-only, so
+            // media a tool returned follows its results as a user message.
+            var parts_media = json.emptyArray(a);
+            var tool_media = json.emptyArray(a);
             for (json.arr(msg, "content")) |blk| {
                 const t = json.str(blk, "type");
                 if (eql(u8, t, "tool_result")) {
@@ -149,10 +150,14 @@ pub fn messages(a: Allocator, out: *json.Value, msgs_in: json.Value, m: catalog.
                     if (json.boolean(blk, "is_error")) content = try std.fmt.allocPrint(a, "[tool error]\n{s}", .{content});
                     const id = try toolId(a, json.str(blk, "tool_use_id"), c.tool_id_max);
                     const imgs = json.arr(blk, "images");
-                    if (imgs.len > 0) {
-                        content = try std.fmt.allocPrint(a, "{s}\n[{d} image{s} attached in the next message]", .{ content, imgs.len, if (imgs.len == 1) "" else "s" });
-                        try json.push(&tool_images, try json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "Images returned by tool call {s}:", .{id}) }));
-                        for (imgs) |iv| if (media.fromJson(iv)) |img| try json.push(&tool_images, try imagePart(a, img));
+                    const atts = json.arr(blk, "attachments");
+                    const total = imgs.len + atts.len;
+                    if (total > 0) {
+                        const noun = if (atts.len == 0) (if (total == 1) "image" else "images") else (if (total == 1) "attachment" else "attachments");
+                        content = try std.fmt.allocPrint(a, "{s}\n[{d} {s} attached in the next message]", .{ content, total, noun });
+                        try json.push(&tool_media, try json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "Media returned by tool call {s}:", .{id}) }));
+                        for (imgs) |iv| if (media.fromJson(iv)) |att| if (try mediaPart(a, att)) |p| try json.push(&tool_media, p);
+                        for (atts) |av| if (media.fromJson(av)) |att| if (try mediaPart(a, att)) |p| try json.push(&tool_media, p);
                     }
                     try json.push(out, try json.object(a, .{
                         .role = "tool",
@@ -162,16 +167,16 @@ pub fn messages(a: Allocator, out: *json.Value, msgs_in: json.Value, m: catalog.
                 } else if (eql(u8, t, "text")) {
                     if (text.items.len > 0) try text.appendSlice(a, "\n\n");
                     try text.appendSlice(a, json.str(blk, "text"));
-                } else if (eql(u8, t, "image")) {
-                    if (media.ofBlock(blk)) |img| try json.push(&images, try imagePart(a, img));
+                } else if (eql(u8, t, "image") or eql(u8, t, "document") or eql(u8, t, "audio")) {
+                    if (media.ofBlock(blk)) |att| if (try mediaPart(a, att)) |p| try json.push(&parts_media, p);
                 }
             }
-            if (json.items(tool_images).len > 0) try json.push(out, try json.object(a, .{ .role = "user", .content = tool_images }));
-            if (json.items(images).len > 0) {
-                // text first, then the images, as one multi-part message
+            if (json.items(tool_media).len > 0) try json.push(out, try json.object(a, .{ .role = "user", .content = tool_media }));
+            if (json.items(parts_media).len > 0) {
+                // text first, then the media, as one multi-part message
                 var parts = json.emptyArray(a);
                 if (text.items.len > 0) try json.push(&parts, try json.object(a, .{ .type = "text", .text = text.items }));
-                for (json.items(images)) |p| try json.push(&parts, p);
+                for (json.items(parts_media)) |p| try json.push(&parts, p);
                 try json.push(out, try json.object(a, .{ .role = "user", .content = parts }));
             } else if (text.items.len > 0) try json.push(out, try json.object(a, .{ .role = "user", .content = text.items }));
             continue;
@@ -205,8 +210,18 @@ pub fn messages(a: Allocator, out: *json.Value, msgs_in: json.Value, m: catalog.
     }
 }
 
-fn imagePart(a: Allocator, img: media.Image) Allocator.Error!json.Value {
-    return json.object(a, .{ .type = "image_url", .image_url = .{ .url = try media.dataUrl(a, img) } });
+fn mediaPart(a: Allocator, att: media.Attachment) Allocator.Error!?json.Value {
+    return switch (att.kind()) {
+        .image => try json.object(a, .{ .type = "image_url", .image_url = .{ .url = try media.dataUrl(a, att) } }),
+        .document => try json.object(a, .{ .type = "file", .file = .{
+            .filename = if (att.name.len > 0) util.basename(att.name) else "document.pdf",
+            .file_data = try media.dataUrl(a, att),
+        } }),
+        .audio => blk: {
+            const fmt = (att.format() orelse break :blk null).openaiAudioFormat() orelse break :blk null;
+            break :blk try json.object(a, .{ .type = "input_audio", .input_audio = .{ .data = att.data, .format = fmt } });
+        },
+    };
 }
 
 /// Tool-call ids must be stable between the assistant turn and its results;

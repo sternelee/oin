@@ -96,6 +96,7 @@ function model(m: Json, api: { api: string; base_url: string }): Json {
   const efforts = Array.isArray(caps.reasoning?.effort) ? caps.reasoning.effort.filter((e: unknown) => typeof e === "string") : []
   const tier = fastTier(caps.service_tier)
   const factor = tier ? tierFactor(m.cost, tier) : undefined
+  const input = Array.isArray(m.modalities?.input) ? m.modalities.input : []
   return prune({
     name: m.name,
     context: num(m.limit?.context),
@@ -103,7 +104,9 @@ function model(m: Json, api: { api: string; base_url: string }): Json {
     reasoning: caps.reasoning?.supported ? true : undefined,
     efforts: efforts.length ? efforts : undefined,
     temperature: caps.temperature === false ? false : undefined,
-    images: (m.modalities?.input ?? []).some((x: unknown) => typeof x === "string" && x.startsWith("image")) || undefined,
+    images: input.some((x: unknown) => typeof x === "string" && x.startsWith("image")) || undefined,
+    pdf: input.some((x: unknown) => x === "application/pdf" || x === "pdf") || undefined,
+    audio: input.some((x: unknown) => typeof x === "string" && x.startsWith("audio")) || undefined,
     cost: cost(m.cost),
     fast: tier ? prune({ tier, factor }) : undefined,
     ...api,

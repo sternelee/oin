@@ -63,7 +63,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     var sys_arr = json.emptyArray(a);
     try json.push(&sys_arr, sys_block);
     try body.object.put(a, "system", sys_arr);
-    const msgs = try messages(a, req.messages, m, req.tools, inline_tools);
+    const msgs = try messagesWith(a, req.messages, m, req.tools, inline_tools, if (k.mock != null) .all else .none);
     try body.object.put(a, "messages", msgs);
 
     if (json.items(req.tools).len > 0) {
@@ -105,6 +105,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         try w.header(a, "x-api-key", cred.value);
     }
     if (betas.items.len > 0) try w.header(a, "anthropic-beta", try std.mem.join(a, ",", betas.items));
+    try llm.openCodeSessionHeader(a, &w, m, req);
     return w;
 }
 
@@ -112,8 +113,12 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
 /// the fallback marker) are only replayed to the model that produced them;
 /// tool_use ids are sanitised to Anthropic's ^[a-zA-Z0-9_-]{1,64}$.
 pub fn messages(a: Allocator, msgs_in: json.Value, m: catalog.Model, tools: json.Value, inline_tools: bool) Allocator.Error!json.Value {
+    return messagesWith(a, msgs_in, m, tools, inline_tools, .none);
+}
+
+fn messagesWith(a: Allocator, msgs_in: json.Value, m: catalog.Model, tools: json.Value, inline_tools: bool, audio: media.AudioSupport) Allocator.Error!json.Value {
     const src = try m.src(a);
-    const msgs = if (m.images) msgs_in else try media.withoutImages(a, msgs_in);
+    const msgs = try media.filterMedia(a, msgs_in, .{ .images = m.images, .pdf = m.pdf, .audio = audio });
     var out = json.emptyArray(a);
     for (json.items(msgs)) |msg| {
         const role = json.str(msg, "role");
@@ -152,13 +157,17 @@ pub fn messages(a: Allocator, msgs_in: json.Value, m: catalog.Model, tools: json
             } else if (std.mem.eql(u8, t, "tool_result")) {
                 b = try json.withoutPrivate(a, blk);
                 try b.object.put(a, "tool_use_id", .{ .string = try toolId(a, json.str(blk, "tool_use_id")) });
-                // images returned by the tool: text plus image blocks
-                if (json.get(b, "images")) |imgs| {
+                // images and attachments returned by the tool: text plus media blocks
+                const imgs = json.get(b, "images");
+                const atts = json.get(b, "attachments");
+                if (imgs != null or atts != null) {
                     _ = b.object.orderedRemove("images");
+                    _ = b.object.orderedRemove("attachments");
                     var parts = json.emptyArray(a);
                     const text = json.str(blk, "content");
                     if (text.len > 0) try json.push(&parts, try json.object(a, .{ .type = "text", .text = text }));
-                    for (json.items(imgs)) |iv| if (media.fromJson(iv)) |img| try json.push(&parts, try media.block(a, img));
+                    if (imgs) |xs| for (json.items(xs)) |iv| if (media.fromJson(iv)) |att| try json.push(&parts, try media.block(a, att));
+                    if (atts) |xs| for (json.items(xs)) |av| if (media.fromJson(av)) |att| try json.push(&parts, try media.block(a, att));
                     try b.object.put(a, "content", parts);
                 }
             } else if (std.mem.eql(u8, t, "text")) {

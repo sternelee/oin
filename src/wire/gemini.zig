@@ -61,6 +61,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     } else {
         try w.header(a, "x-goog-api-key", cred.value);
     }
+    try llm.openCodeSessionHeader(a, &w, m, req);
     return w;
 }
 
@@ -79,7 +80,7 @@ fn inlineData(a: Allocator, img: media.Image) Allocator.Error!json.Value {
 /// from the preceding tool_use blocks.
 pub fn contents(a: Allocator, msgs_in: json.Value, m: catalog.Model) Allocator.Error!json.Value {
     const src = try m.src(a);
-    const msgs = if (m.images) msgs_in else try media.withoutImages(a, msgs_in);
+    const msgs = try media.filterMedia(a, msgs_in, .{ .images = m.images, .pdf = m.pdf, .audio = if (m.audio) .all else .none });
     var out = json.emptyArray(a);
     // tool_use id -> function name / Gemini call id
     var names: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -119,13 +120,16 @@ pub fn contents(a: Allocator, msgs_in: json.Value, m: catalog.Model) Allocator.E
                     .id = gem_ids.get(id),
                     .response = resp,
                 } });
-            } else if (eql(u8, t, "image")) blk: {
-                const img = media.ofBlock(blk) orelse continue;
-                break :blk try inlineData(a, img);
+            } else if (eql(u8, t, "image") or eql(u8, t, "document") or eql(u8, t, "audio")) blk: {
+                const att = media.ofBlock(blk) orelse continue;
+                break :blk try inlineData(a, att);
             } else continue;
             try json.push(&parts, p);
-            // images a tool returned follow its response as inline data
-            if (eql(u8, t, "tool_result")) for (json.arr(blk, "images")) |iv| if (media.fromJson(iv)) |img| try json.push(&parts, try inlineData(a, img));
+            // media a tool returned follows its response as inline data
+            if (eql(u8, t, "tool_result")) {
+                for (json.arr(blk, "images")) |iv| if (media.fromJson(iv)) |att| try json.push(&parts, try inlineData(a, att));
+                for (json.arr(blk, "attachments")) |av| if (media.fromJson(av)) |att| try json.push(&parts, try inlineData(a, att));
+            }
         }
         if (json.items(parts).len == 0) continue;
         try json.push(&out, try json.object(a, .{ .role = if (eql(u8, role, "assistant")) "model" else "user", .parts = parts }));

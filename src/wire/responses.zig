@@ -70,14 +70,27 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     try w.header(a, "accept", "text/event-stream");
     try w.header(a, "authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{cred.value}));
     if (login) |kind| try subscription.addHeaders(&w, a, kind, m.id, cred, util.firstLine(req.cache_key, 64));
+    try llm.openCodeSessionHeader(a, &w, m, req);
     return w;
 }
 
 /// Canonical messages -> Responses `input` items. Reasoning items and item
 /// ids are only replayed to the model that produced them.
+fn mediaPart(a: Allocator, att: media.Attachment) Allocator.Error!?json.Value {
+    return switch (att.kind()) {
+        .image => try json.object(a, .{ .type = "input_image", .image_url = try media.dataUrl(a, att) }),
+        .document => try json.object(a, .{
+            .type = "input_file",
+            .filename = if (att.name.len > 0) util.basename(att.name) else "document.pdf",
+            .file_data = try media.dataUrl(a, att),
+        }),
+        .audio => null,
+    };
+}
+
 pub fn input(a: Allocator, msgs_in: json.Value, m: catalog.Model) Allocator.Error!json.Value {
     const src = try m.src(a);
-    const msgs = if (m.images) msgs_in else try media.withoutImages(a, msgs_in);
+    const msgs = try media.filterMedia(a, msgs_in, .{ .images = m.images, .pdf = m.pdf, .audio = .none });
     var out = json.emptyArray(a);
     for (json.items(msgs)) |msg| {
         const role = json.str(msg, "role");
@@ -91,11 +104,13 @@ pub fn input(a: Allocator, msgs_in: json.Value, m: catalog.Model) Allocator.Erro
                     var content = json.str(blk, "content");
                     if (json.boolean(blk, "is_error")) content = try std.fmt.allocPrint(a, "[tool error]\n{s}", .{content});
                     const imgs = json.arr(blk, "images");
-                    // images returned by the tool: the output becomes a list of parts
-                    const output: json.Value = if (imgs.len == 0) .{ .string = content } else blk: {
+                    const atts = json.arr(blk, "attachments");
+                    // media returned by the tool: the output becomes a list of parts
+                    const output: json.Value = if (imgs.len == 0 and atts.len == 0) .{ .string = content } else blk: {
                         var op = json.emptyArray(a);
                         if (content.len > 0) try json.push(&op, try json.object(a, .{ .type = "input_text", .text = content }));
-                        for (imgs) |iv| if (media.fromJson(iv)) |img| try json.push(&op, try json.object(a, .{ .type = "input_image", .image_url = try media.dataUrl(a, img) }));
+                        for (imgs) |iv| if (media.fromJson(iv)) |att| if (try mediaPart(a, att)) |p| try json.push(&op, p);
+                        for (atts) |av| if (media.fromJson(av)) |att| if (try mediaPart(a, att)) |p| try json.push(&op, p);
                         break :blk op;
                     };
                     try json.push(&out, try json.object(a, .{
@@ -105,9 +120,9 @@ pub fn input(a: Allocator, msgs_in: json.Value, m: catalog.Model) Allocator.Erro
                     }));
                 } else if (eql(u8, t, "text")) {
                     try json.push(&parts, try json.object(a, .{ .type = "input_text", .text = json.str(blk, "text") }));
-                } else if (eql(u8, t, "image")) {
-                    const img = media.ofBlock(blk) orelse continue;
-                    try json.push(&parts, try json.object(a, .{ .type = "input_image", .image_url = try media.dataUrl(a, img) }));
+                } else if (eql(u8, t, "image") or eql(u8, t, "document")) {
+                    const att = media.ofBlock(blk) orelse continue;
+                    if (try mediaPart(a, att)) |p| try json.push(&parts, p);
                 }
             }
             if (json.items(parts).len > 0) try json.push(&out, try json.object(a, .{ .role = "user", .content = parts }));

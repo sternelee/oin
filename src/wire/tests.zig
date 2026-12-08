@@ -431,6 +431,51 @@ test "completions cache hints" {
     try expectStr("reasoning.encrypted_content", json.asStr(json.arr(v4, "include")[0]).?);
 }
 
+test "opencode session header" {
+    var t: TestKernel = undefined;
+    try t.open();
+    defer t.close();
+    const k = t.k;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const req: llm.Request = .{ .cache_key = "ses_root", .session_id = "ses_leaf", .system = "S", .messages = try json.parse(a,
+        \\[{"role":"user","content":[{"type":"text","text":"hi"}]}]
+    ), .tools = json.emptyArray(a) };
+
+    // every API route on the Go gateway carries it; the conversation's root
+    // session id wins over the calling (sub)agent's own
+    const go = "https://opencode.ai/inference/go";
+    const m: Model = .{ .provider = "opencode", .id = "x", .api = .openai_completions, .base_url = go ++ "/openai/v1" };
+    const bc, const wc = try buildBody(completions, a, k, m, req);
+    _ = bc;
+    try expectStr("ses_root", headerValue(wc, "x-opencode-session"));
+    const mr: Model = .{ .provider = "opencode", .id = "x", .api = .openai_responses, .base_url = go ++ "/openai/v1" };
+    const br, const wr = try buildBody(responses, a, k, mr, req);
+    _ = br;
+    try expectStr("ses_root", headerValue(wr, "x-opencode-session"));
+    const ma: Model = .{ .provider = "opencode", .id = "x", .api = .anthropic_messages, .base_url = go ++ "/anthropic/v1" };
+    const ba, const wa = try buildBody(anthropic, a, k, ma, req);
+    _ = ba;
+    try expectStr("ses_root", headerValue(wa, "x-opencode-session"));
+    const mg: Model = .{ .provider = "opencode", .id = "x", .api = .google_generative, .base_url = go ++ "/google/v1beta" };
+    const bg, const wg = try buildBody(gemini, a, k, mg, req);
+    _ = bg;
+    try expectStr("ses_root", headerValue(wg, "x-opencode-session"));
+
+    // title and review calls carry only the session, and Zen takes it too
+    const titled: llm.Request = .{ .session_id = "ses_title", .system = "S", .messages = req.messages, .tools = json.emptyArray(a) };
+    const zen: Model = .{ .provider = "opencode", .id = "x", .api = .openai_completions, .base_url = "https://opencode.ai/inference/openai/v1" };
+    const bz, const wz = try buildBody(completions, a, k, zen, titled);
+    _ = bz;
+    try expectStr("ses_title", headerValue(wz, "x-opencode-session"));
+
+    // other providers keep their request untouched
+    const bo, const wo = try buildBody(completions, a, k, .{ .provider = "openai", .id = "gpt-x", .api = .openai_completions, .base_url = "https://api.openai.com/v1" }, req);
+    _ = bo;
+    try expectStr("", headerValue(wo, "x-opencode-session"));
+}
+
 test "gemini request shape" {
     var t: TestKernel = undefined;
     try t.open();
@@ -689,4 +734,75 @@ test "fast mode through gateways" {
         .{ "", "[DONE]" },
     });
     try testing.expect(!v_std.fast);
+}
+
+test "multimodal PDF and audio across wire adapters" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try json.parse(a,
+        \\[
+        \\  {"role":"user","content":[
+        \\    {"type":"text","text":"check these"},
+        \\    {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQ="},"title":"docs/spec.pdf"},
+        \\    {"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"UklGRg=="},"title":"voice.wav"},
+        \\    {"type":"audio","source":{"type":"base64","media_type":"audio/ogg","data":"T2dnUw=="},"title":"clip.ogg"}
+        \\  ]},
+        \\  {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"read","input":{"path":"a.pdf"}}]},
+        \\  {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"[application/pdf document a.pdf, 12 bytes]","attachments":[{"media_type":"application/pdf","data":"JVBERi0xLjQ=","name":"a.pdf"}]}]}
+        \\]
+    );
+
+    // Anthropic: PDF native (user + tool_result); audio replaced by placeholders
+    const anth_m: Model = .{ .provider = "anthropic", .id = "claude-x", .api = .anthropic_messages, .images = true, .pdf = true, .audio = true };
+    const anth = json.items(try anthropic.messages(a, msgs, anth_m, json.emptyArray(a), false));
+    const ab = json.arr(anth[0], "content");
+    try expectStr("document", json.str(ab[1], "type"));
+    try expectStr("docs/spec.pdf", json.str(ab[1], "title"));
+    try expectStr("text", json.str(ab[2], "type"));
+    try testing.expect(std.mem.find(u8, json.str(ab[2], "text"), "voice.wav") != null);
+    const atr = json.arr(json.arr(anth[2], "content")[0], "content");
+    try expectStr("document", json.str(atr[1], "type"));
+    // Anthropic without pdf: document becomes placeholder
+    const anth_nopdf = json.items(try anthropic.messages(a, msgs, .{ .provider = "anthropic", .id = "claude-x", .api = .anthropic_messages, .images = true, .pdf = false }, json.emptyArray(a), false));
+    try expectStr("text", json.str(json.arr(anth_nopdf[0], "content")[1], "type"));
+    try testing.expect(std.mem.find(u8, json.str(json.arr(anth_nopdf[0], "content")[1], "text"), "docs/spec.pdf") != null);
+
+    // Gemini: PDF and all audio formats travel as inlineData (including tool_result attachments)
+    const gem_m: Model = .{ .provider = "google", .id = "gem-x", .api = .google_generative, .images = true, .pdf = true, .audio = true };
+    const gem = json.items(try gemini.contents(a, msgs, gem_m));
+    const gp = json.arr(gem[0], "parts");
+    try expectStr("application/pdf", json.str(json.get(gp[1], "inlineData").?, "mimeType"));
+    try expectStr("audio/wav", json.str(json.get(gp[2], "inlineData").?, "mimeType"));
+    try expectStr("audio/ogg", json.str(json.get(gp[3], "inlineData").?, "mimeType"));
+    const gtr = json.arr(gem[2], "parts");
+    try expectStr("application/pdf", json.str(json.get(gtr[1], "inlineData").?, "mimeType"));
+
+    // OpenAI Responses: PDF -> input_file (user + function_call_output); audio -> placeholder
+    const resp_m: Model = .{ .provider = "openai", .id = "gpt-x", .api = .openai_responses, .images = true, .pdf = true, .audio = true };
+    const resp = json.items(try responses.input(a, msgs, resp_m));
+    const rp = json.arr(resp[0], "content");
+    try expectStr("input_file", json.str(rp[1], "type"));
+    try expectStr("spec.pdf", json.str(rp[1], "filename"));
+    try expectStr("data:application/pdf;base64,JVBERi0xLjQ=", json.str(rp[1], "file_data"));
+    try expectStr("input_text", json.str(rp[2], "type"));
+    const rtr = json.arr(resp[2], "output");
+    try expectStr("input_file", json.str(rtr[1], "type"));
+
+    // OpenAI Chat Completions: PDF -> file, WAV -> input_audio, OGG -> format placeholder
+    const cc_m: Model = .{ .provider = "openai", .id = "gpt-audio", .api = .openai_completions, .images = true, .pdf = true, .audio = true };
+    var cc = json.emptyArray(a);
+    try completions.messages(a, &cc, msgs, cc_m, .{});
+    const cc_items = json.items(cc);
+    const cp = json.arr(cc_items[0], "content");
+    try expectStr("text", json.str(cp[0], "type"));
+    try testing.expect(std.mem.find(u8, json.str(cp[0], "text"), "WAV and MP3") != null);
+    try expectStr("file", json.str(cp[1], "type"));
+    try expectStr("spec.pdf", json.str(json.get(cp[1], "file").?, "filename"));
+    try expectStr("input_audio", json.str(cp[2], "type"));
+    try expectStr("wav", json.str(json.get(cp[2], "input_audio").?, "format"));
+    // Tool result PDF follows the tool message as a user message
+    try expectStr("tool", json.str(cc_items[2], "role"));
+    try expectStr("user", json.str(cc_items[3], "role"));
+    try expectStr("file", json.str(json.arr(cc_items[3], "content")[1], "type"));
 }

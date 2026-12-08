@@ -779,8 +779,13 @@ pub fn fetchModels(k: *Kernel, a: Allocator, kind: Kind, l: Login) ?[]const u8 {
     return null;
 }
 
-fn hasImage(inputs: []const json.Value) bool {
-    for (inputs) |x| if (json.asStr(x)) |s| if (std.mem.startsWith(u8, s, "image")) return true;
+fn hasModality(inputs: []const json.Value, prefix: []const u8) bool {
+    for (inputs) |x| if (json.asStr(x)) |s| if (std.mem.startsWith(u8, s, prefix)) return true;
+    return false;
+}
+
+fn hasPdf(inputs: []const json.Value) bool {
+    for (inputs) |x| if (json.asStr(x)) |s| if (eql(u8, s, "pdf") or eql(u8, s, "application/pdf")) return true;
     return false;
 }
 
@@ -797,13 +802,16 @@ pub fn modelsDoc(a: Allocator, kind: Kind, v: json.Value) Allocator.Error!?[]con
             for (json.arr(m, "supported_reasoning_levels")) |lvl| for (config.effort_levels) |known| {
                 if (eql(u8, json.str(lvl, "effort"), known)) try json.push(&efforts, .{ .string = known });
             };
+            const inputs = json.arr(m, "input_modalities");
+            const imgs = hasModality(inputs, "image");
             try json.put(a, &models, slug, try json.object(a, .{
                 .name = json.strOr(m, "display_name", slug),
                 .context = json.intOr(m, "context_window", 272000),
                 .max_output = @as(i64, 128000),
                 .efforts = efforts,
                 .temperature = false,
-                .images = hasImage(json.arr(m, "input_modalities")),
+                .images = imgs,
+                .pdf = imgs or hasPdf(inputs),
             }));
         },
         .grok => for (json.arr(v, "data")) |m| {
@@ -815,12 +823,15 @@ pub fn modelsDoc(a: Allocator, kind: Kind, v: json.Value) Allocator.Error!?[]con
             if (ctx == 0) ctx = 256000;
             var out = json.int(m, "max_output_tokens");
             if (out == 0) out = 64000;
+            const inputs = json.arr(m, "input_modalities");
             try json.put(a, &models, id, try json.object(a, .{
                 .name = json.strOr(m, "name", json.strOr(m, "display_name", id)),
                 .context = ctx,
                 .max_output = out,
                 .reasoning = true,
-                .images = hasImage(json.arr(m, "input_modalities")),
+                .images = hasModality(inputs, "image"),
+                .pdf = hasPdf(inputs),
+                .audio = hasModality(inputs, "audio"),
             }));
         },
     }

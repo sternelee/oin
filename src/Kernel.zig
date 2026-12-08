@@ -453,7 +453,7 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
     }
     k.setModel(cfg.model, diag) catch {
         if (k.mock == null) return error.OpenFailed;
-        k.model = .{ .provider = "mock", .id = "mock", .api = .anthropic_messages, .reasoning = true, .max_output = 64000, .images = true };
+        k.model = .{ .provider = "mock", .id = "mock", .api = .anthropic_messages, .reasoning = true, .max_output = 64000, .images = true, .pdf = true, .audio = true };
     };
     k.base = try Scope.create(k, .{ .sid = "" });
     k.agents.loadProfiles(k);

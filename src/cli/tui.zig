@@ -661,12 +661,14 @@ const PendingAsk = struct {
     rules: []const u8 = "",
 };
 
-/// An image waiting to go out with the next prompt, shown in the draft as
-/// "[image #N]" (gpa strings).
+/// A media attachment waiting to go out with the next prompt, shown in the
+/// draft as "[image #N]", "[pdf #N]" or "[audio #N]" (gpa strings).
 const PendingImage = struct {
     n: u32,
+    kind: oi.media.Kind = .image,
     media_type: []const u8,
     data: []const u8,
+    name: []const u8 = "",
 };
 
 const Entry = struct {
@@ -1234,7 +1236,7 @@ pub const Ui = struct {
             },
             .ctrl_z => return ui.suspendUi(),
             .ctrl_v => return ui.pasteImage(),
-            .paste => |t| if (clipboard.imagePath(ui.scratch(), ui.io, t)) |path| return ui.attachImageFile(path),
+            .paste => |t| if (clipboard.filePath(ui.scratch(), ui.io, ui.k.env, t)) |path| return ui.attachPath(path),
             else => {},
         }
         const a = ui.scratch();
@@ -1281,12 +1283,32 @@ pub const Ui = struct {
         ui.attachImage(bytes, "clipboard");
     }
 
-    fn attachImageFile(ui: *Ui, path: []const u8) void {
-        const bytes = util.readFile(ui.scratch(), ui.io, path, oi.media.max_bytes + 1) orelse {
-            ui.setHint("cannot read that image");
+    fn attachPath(ui: *Ui, path: []const u8) void {
+        const a = ui.scratch();
+        const st = std.Io.Dir.cwd().statFile(ui.io, path, .{}) catch {
+            ui.setHint("cannot read that file");
             return;
         };
-        ui.attachImage(bytes, util.basename(path));
+        if (st.size <= oi.media.max_file_bytes) {
+            if (util.readFile(a, ui.io, path, oi.media.max_file_bytes + 1)) |bytes| {
+                if (oi.media.sniff(bytes)) |media_fmt| {
+                    if (oi.media.mediaFromBytes(a, bytes, oi.gate.relToCwd(ui.k.cfg.cwd, path))) |att| {
+                        return ui.attachMedia(att, util.basename(path));
+                    } else |e| {
+                        if (media_fmt.kind() == .image) {
+                            ui.setHint(ui.fmt("image not attached: {s}", .{oi.media.describeError(e)}));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // Any other file (text, office docs, archives, oversized binaries):
+        // insert an @mention so expand.zig attaches text or a binary reference.
+        const rel = oi.gate.relToCwd(ui.k.cfg.cwd, path);
+        const needs_quote = std.mem.findAny(u8, rel, " \t\"") != null;
+        ui.ed.insertText(if (needs_quote) ui.fmt("@\"{s}\" ", .{rel}) else ui.fmt("@{s} ", .{rel}));
+        ui.toastSet(ui.fmt("attached {s}", .{util.basename(path)}));
     }
 
     fn attachImage(ui: *Ui, bytes: []const u8, from: []const u8) void {
@@ -1294,15 +1316,26 @@ pub const Ui = struct {
             ui.setHint(ui.fmt("image not attached: {s}", .{oi.media.describeError(e)}));
             return;
         };
-        if (!ui.k.model.images) ui.setHint(ui.fmt("{s} does not accept images; it will get a placeholder", .{ui.k.cfg.model}));
+        ui.attachMedia(img, from);
+    }
+
+    fn attachMedia(ui: *Ui, att: oi.media.Attachment, from: []const u8) void {
+        const k = att.kind();
+        switch (k) {
+            .image => if (!ui.k.model.images) ui.setHint(ui.fmt("{s} does not accept images; it will get a placeholder", .{ui.k.cfg.model})),
+            .document => if (!ui.k.model.pdf) ui.setHint(ui.fmt("{s} does not accept PDFs; it will get a placeholder", .{ui.k.cfg.model})),
+            .audio => if (!ui.k.model.audio) ui.setHint(ui.fmt("{s} does not accept audio; it will get a placeholder", .{ui.k.cfg.model})),
+        }
         ui.next_image += 1;
         ui.images.append(ui.gpa, .{
             .n = ui.next_image,
-            .media_type = ui.gpa.dupe(u8, img.media_type) catch return,
-            .data = ui.gpa.dupe(u8, img.data) catch return,
+            .kind = k,
+            .media_type = ui.gpa.dupe(u8, att.media_type) catch return,
+            .data = ui.gpa.dupe(u8, att.data) catch return,
+            .name = if (att.name.len > 0) ui.gpa.dupe(u8, att.name) catch return else "",
         }) catch return;
-        ui.ed.insertText(ui.fmt("[image #{d}] ", .{ui.next_image}));
-        ui.toastSet(ui.fmt("attached image #{d} from {s}", .{ ui.next_image, from }));
+        ui.ed.insertText(ui.fmt("[{s} #{d}] ", .{ k.label(), ui.next_image }));
+        ui.toastSet(ui.fmt("attached {s} #{d} from {s}", .{ k.label(), ui.next_image, from }));
     }
 
     fn toastSet(ui: *Ui, t: []const u8) void {
@@ -1311,21 +1344,26 @@ pub const Ui = struct {
         ui.toast_at = ui.now();
     }
 
-    /// The images whose "[image #N]" marker is still in `text`, as
-    /// canonical blocks; all pending images are released.
+    /// The attachments whose "[image|pdf|audio #N]" marker is still in `text`,
+    /// as canonical blocks; all pending attachments are released.
     fn takeImages(ui: *Ui, a: Allocator, text: []const u8) json.Value {
         defer {
             for (ui.images.items) |img| {
                 ui.gpa.free(img.media_type);
                 ui.gpa.free(img.data);
+                if (img.name.len > 0) ui.gpa.free(img.name);
             }
             ui.images.clearRetainingCapacity();
         }
         var out = json.emptyArray(a);
         for (ui.images.items) |img| {
-            const marker = std.fmt.allocPrint(a, "[image #{d}]", .{img.n}) catch continue;
+            const marker = std.fmt.allocPrint(a, "[{s} #{d}]", .{ img.kind.label(), img.n }) catch continue;
             if (std.mem.find(u8, text, marker) == null) continue;
-            const blk = oi.media.block(a, .{ .media_type = a.dupe(u8, img.media_type) catch continue, .data = a.dupe(u8, img.data) catch continue }) catch continue;
+            const blk = oi.media.block(a, .{
+                .media_type = a.dupe(u8, img.media_type) catch continue,
+                .data = a.dupe(u8, img.data) catch continue,
+                .name = if (img.name.len > 0) a.dupe(u8, img.name) catch continue else "",
+            }) catch continue;
             json.push(&out, blk) catch {};
         }
         return if (json.items(out).len > 0) out else .null;
@@ -2176,6 +2214,7 @@ pub const Ui = struct {
         for (ui.images.items) |img| {
             ui.gpa.free(img.media_type);
             ui.gpa.free(img.data);
+            if (img.name.len > 0) ui.gpa.free(img.name);
         }
         ui.images.deinit(ui.gpa);
         ui.clearEntries();

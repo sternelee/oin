@@ -26,7 +26,7 @@ const usage =
     \\  oi [flags]                      interactive session (full-screen terminal UI)
     \\  oi [flags] -p "prompt"          one-shot: run a turn, print the answer, exit
     \\  oi [flags] --prompt-file <path> one-shot: read the prompt from a file (or - for stdin)
-    \\        [--output-format text|json|stream-json] [--image file ...]
+    \\        [--output-format text|json|stream-json] [--file file ...] [--image file ...]
     \\  oi sessions                     list recent sessions
     \\  oi log [session]                show a session's event tree (● on head path, ◉ head)
     \\  oi rewind <event> [-s session] [--no-files] [--force]
@@ -102,6 +102,7 @@ const Cli = struct {
     prompt_file: ?[]const u8 = null,
     output: OutputFormat = .text,
     images: std.ArrayList([]const u8) = .empty,
+    files: std.ArrayList([]const u8) = .empty,
     session: []const u8 = "",
     session_flag: bool = false,
     cont: bool = false,
@@ -175,6 +176,8 @@ fn parseArgs(arena: Allocator, args: []const []const u8, cfg: *oi.config.Config,
             cli.output = std.meta.stringToEnum(OutputFormat, v) orelse return diag.set("--output-format must be text, json or stream-json", .{});
         } else if (eql(u8, a, "--image")) {
             try cli.images.append(arena, value(args, &i) orelse return diag.set("{s} needs a value", .{a}));
+        } else if (eql(u8, a, "--file")) {
+            try cli.files.append(arena, value(args, &i) orelse return diag.set("{s} needs a value", .{a}));
         } else if (eql(u8, a, "-s") or eql(u8, a, "--session")) {
             cli.session = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
             cli.session_flag = true;
@@ -391,7 +394,9 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
         }
     }
 
-    if (cli.images.items.len > 0 and cli.prompt.len == 0) return fail("--image needs a prompt (-p or --prompt-file)", .{});
+    if ((cli.images.items.len > 0 or cli.files.items.len > 0) and cli.prompt.len == 0) {
+        return fail("{s} needs a prompt (-p or --prompt-file)", .{if (cli.files.items.len > 0) "--file" else "--image"});
+    }
     if (cli.prompt.len > 0) {
         if (sid.len == 0) sid = try k.newSession(arena);
         var blocks = json.emptyArray(arena);
@@ -399,6 +404,10 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
             const bytes = util.readFile(arena, io, path, oi.media.max_bytes + 1) orelse return fail("cannot read image {s}", .{path});
             const img = oi.media.fromBytes(arena, bytes) catch |e| return fail("{s}: {s}", .{ path, oi.media.describeError(e) });
             try json.push(&blocks, try oi.media.block(arena, img));
+        }
+        for (cli.files.items) |path| {
+            const blk = oi.agent.attachLocalFile(arena, io, init.environ_map, cfg.cwd, path) catch |e| return fail("cannot attach {s}: {s}", .{ path, @errorName(e) });
+            try json.push(&blocks, blk);
         }
         var jsink: JsonSink = .{ .io = io, .stream = cli.output == .@"stream-json" };
         var jsink_id: u32 = 0;
@@ -796,12 +805,15 @@ test "parseArgs: --prompt-file parsing and conflict checks" {
         var cfg: oi.config.Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
         var cli: Cli = .{};
         var diag: ArgDiag = .{};
-        try parseArgs(a, &.{ "--no-save", "--prompt-file", "prompt.txt", "--output-format", "json", "--image", "a.png" }, &cfg, &cli, &diag);
+        try parseArgs(a, &.{ "--no-save", "--prompt-file", "prompt.txt", "--output-format", "json", "--image", "a.png", "--file", "spec.pdf", "--file", "archive.zip" }, &cfg, &cli, &diag);
         try std.testing.expectEqualStrings("prompt.txt", cli.prompt_file.?);
         try std.testing.expect(cfg.no_save);
         try std.testing.expectEqual(OutputFormat.json, cli.output);
         try std.testing.expectEqual(@as(usize, 1), cli.images.items.len);
         try std.testing.expectEqualStrings("a.png", cli.images.items[0]);
+        try std.testing.expectEqual(@as(usize, 2), cli.files.items.len);
+        try std.testing.expectEqualStrings("spec.pdf", cli.files.items[0]);
+        try std.testing.expectEqualStrings("archive.zip", cli.files.items[1]);
     }
 
     // stdin sentinel "-"

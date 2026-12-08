@@ -384,12 +384,12 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
                 r.notices = json.isObject(json.get(json.get(caps, "session") orelse .null, "notices") orelse .null);
                 r.subagents = json.isObject(json.get(caps, "subagents") orelse .null);
                 const auth = try authMethodsV1(a, TerminalAuthCaps.fromClientCaps(caps), k.self_exe);
-                return q.reply("{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true,\"promptCapabilities\":{{\"image\":true,\"audio\":false,\"embeddedContext\":true}},\"mcpCapabilities\":{{\"http\":true,\"sse\":false}},\"sessionCapabilities\":{{\"list\":{{}},\"resume\":{{}},\"close\":{{}}}}}},\"authMethods\":{s},\"agentInfo\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}}}}", .{ auth, json.fmtString(version) });
+                return q.reply("{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true,\"promptCapabilities\":{{\"image\":true,\"audio\":true,\"embeddedContext\":true}},\"mcpCapabilities\":{{\"http\":true,\"sse\":false}},\"sessionCapabilities\":{{\"list\":{{}},\"resume\":{{}},\"close\":{{}}}}}},\"authMethods\":{s},\"agentInfo\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}}}}", .{ auth, json.fmtString(version) });
             }
             r.version = protocol_version;
             r.notices = true;
             r.subagents = true;
-            q.reply("{{\"protocolVersion\":{d},\"info\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}},\"capabilities\":{{\"session\":{{\"prompt\":{{\"embeddedContext\":{{}},\"image\":{{}}}},\"mcp\":{{\"stdio\":{{}},\"http\":{{}}}}}}}}}}", .{ protocol_version, json.fmtString(version) });
+            q.reply("{{\"protocolVersion\":{d},\"info\":{{\"name\":\"oi\",\"title\":\"oi\",\"version\":{f}}},\"capabilities\":{{\"session\":{{\"prompt\":{{\"embeddedContext\":{{}},\"image\":{{}},\"audio\":{{}}}},\"mcp\":{{\"stdio\":{{}},\"http\":{{}}}}}}}}}}", .{ protocol_version, json.fmtString(version) });
         },
         .authenticate => {
             if (validateAuthenticate(params)) |msg| return q.fail(Code.invalid_params, msg);
@@ -694,7 +694,7 @@ fn prompt(r: *Rpc, a: Allocator, q: Request, params: json.Value) Allocator.Error
     const blocks = json.get(params, "prompt") orelse return q.fail(Code.invalid_params, "prompt is required");
     if (blocks != .array or blocks.array.items.len == 0) return q.fail(Code.invalid_params, "prompt must be a non-empty array of content blocks");
     const text = promptText(a, blocks) catch |e| return switch (e) {
-        error.Unsupported => q.fail(Code.invalid_params, "unsupported content block (oi accepts text, image, resource_link and resource)"),
+        error.Unsupported => q.fail(Code.invalid_params, "unsupported content block (oi accepts text, image, audio, resource_link and resource)"),
         error.OutOfMemory => error.OutOfMemory,
     };
     // idempotency keys are v2
@@ -724,10 +724,10 @@ fn startTurn(r: *Rpc, s: *Sess, id_json: []const u8, text: []const u8, blocks_js
     defer scratch.deinit();
     const sa = scratch.allocator();
     var why: []const u8 = "";
-    const images = promptImages(sa, json.parseOrNull(sa, blocks_json) orelse .null, &why) catch |e| {
+    const attachments = promptAttachments(k, sa, json.parseOrNull(sa, blocks_json) orelse .null, &why) catch |e| {
         return failRaw(r, id_json, Code.invalid_params, if (e == error.Invalid) why else "out of memory");
     };
-    const t = agent.startPrompt(k, .{ .sid = s.id, .text = text, .model = s.model, .effort = s.effort, .fast = s.fast, .key = key, .blocks = images }, .init(s, turnDone)) catch |e| {
+    const t = agent.startPrompt(k, .{ .sid = s.id, .text = text, .model = s.model, .effort = s.effort, .fast = s.fast, .key = key, .blocks = attachments }, .init(s, turnDone)) catch |e| {
         return failRaw(r, id_json, Code.internal, switch (e) {
             error.Busy => "the session is busy",
             error.OutOfMemory => "out of memory",
@@ -815,32 +815,61 @@ fn promptText(a: Allocator, blocks: json.Value) error{ OutOfMemory, Unsupported 
             try b.appendSlice(a, json.str(blk, "text"));
         } else if (std.mem.eql(u8, t, "resource")) {
             const res = json.get(blk, "resource") orelse json.emptyObject();
-            // an embedded image travels as an image block (promptImages)
-            if (json.str(res, "blob").len > 0 and media.Format.fromMediaType(json.str(res, "mimeType")) != null) continue;
+            // binary embedded resources travel as attachment blocks (promptAttachments)
+            if (json.str(res, "blob").len > 0) continue;
             try b.print(a, "\n\n<resource uri={f}>\n{s}\n</resource>", .{ json.fmtString(json.str(res, "uri")), json.str(res, "text") });
         } else if (std.mem.eql(u8, t, "resource_link")) {
             try b.print(a, "\n\n(see {s})", .{json.str(blk, "uri")});
-        } else if (!std.mem.eql(u8, t, "image")) return error.Unsupported;
+        } else if (!std.mem.eql(u8, t, "image") and !std.mem.eql(u8, t, "audio")) return error.Unsupported;
     }
     return b.items;
 }
 
-/// The images of an ACP prompt (image blocks, embedded image resources)
-/// as canonical blocks.
-fn promptImages(a: Allocator, blocks: json.Value, why: *[]const u8) error{ OutOfMemory, Invalid }!json.Value {
-    var list: std.ArrayList(json.Value) = .empty;
+/// The attachments of an ACP prompt (image blocks, audio blocks, and embedded
+/// binary resources of any type) as canonical blocks.
+fn promptAttachments(k: *Kernel, a: Allocator, blocks: json.Value, why: *[]const u8) error{ OutOfMemory, Invalid }!json.Value {
+    var out = json.emptyArray(a);
+    var img_n: usize = 0;
+    var aud_n: usize = 0;
+    var res_n: usize = 0;
     for (json.items(blocks)) |blk| {
         const t = json.str(blk, "type");
         if (std.mem.eql(u8, t, "image")) {
-            try list.append(a, try json.object(a, .{ .media_type = json.str(blk, "mimeType"), .data = json.str(blk, "data") }));
+            img_n += 1;
+            const img = media.fromBase64(a, json.str(blk, "mimeType"), json.str(blk, "data")) catch |e| {
+                why.* = std.fmt.allocPrint(a, "image {d}: {s}", .{ img_n, media.describeError(e) }) catch "invalid image";
+                return error.Invalid;
+            };
+            try json.push(&out, try media.block(a, img));
+        } else if (std.mem.eql(u8, t, "audio")) {
+            aud_n += 1;
+            const aud = media.audioFromBase64(a, json.str(blk, "mimeType"), json.str(blk, "data"), "") catch |e| {
+                why.* = std.fmt.allocPrint(a, "audio {d}: {s}", .{ aud_n, media.describeError(e) }) catch "invalid audio";
+                return error.Invalid;
+            };
+            try json.push(&out, try media.block(a, aud));
         } else if (std.mem.eql(u8, t, "resource")) {
             const res = json.get(blk, "resource") orelse continue;
-            if (json.str(res, "blob").len > 0 and media.Format.fromMediaType(json.str(res, "mimeType")) != null) {
-                try list.append(a, try json.object(a, .{ .media_type = json.str(res, "mimeType"), .data = json.str(res, "blob") }));
-            }
+            const b64 = std.mem.trim(u8, json.str(res, "blob"), " \t\r\n");
+            if (b64.len == 0) continue;
+            res_n += 1;
+            const raw = media.decodeBase64(a, b64, media.max_upload_bytes) catch |e| {
+                why.* = std.fmt.allocPrint(a, "resource {d}: {s}", .{ res_n, if (e == error.TooLarge) "file is larger than 32 MB" else "invalid base64 data" }) catch "invalid resource";
+                return error.Invalid;
+            };
+            const uri = json.str(res, "uri");
+            const name = if (uri.len > 0) util.basename(uri) else "";
+            const attached = agent.attachBytes(a, k.io, k.cfg.data_dir, name, json.str(res, "mimeType"), raw, b64) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    why.* = std.fmt.allocPrint(a, "resource {d}: cannot save upload ({s})", .{ res_n, @errorName(e) }) catch "upload failed";
+                    return error.Invalid;
+                },
+            };
+            try json.push(&out, attached);
         }
     }
-    return agent.imageBlocks(a, list.items, why);
+    return if (json.items(out).len > 0) out else .null;
 }
 
 /// Custom commands, skills and /compact as ACP `availableCommands`, plus

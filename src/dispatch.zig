@@ -251,6 +251,7 @@ const Post = struct {
     content: []const u8 = "",
     is_error: bool = false,
     images: json.Value = .null,
+    attachments: json.Value = .null,
     /// {"path","before","after"} entries recorded on the tool_result.
     files: json.Value = .null,
     /// Sub-agent report fields.
@@ -541,6 +542,15 @@ fn envelopeResult(a: Allocator, out: tools.Output) Result {
         for (out.images, 0..) |img, i| b.print(a, "{s}{{\"media_type\":{f},\"data\":{f}}}", .{ if (i > 0) "," else "", json.fmtString(img.media_type), json.fmtString(img.data) }) catch {};
         b.append(a, ']') catch {};
     }
+    if (out.attachments.len > 0) {
+        b.appendSlice(a, ",\"attachments\":[") catch {};
+        for (out.attachments, 0..) |att, i| {
+            b.print(a, "{s}{{\"media_type\":{f},\"data\":{f}", .{ if (i > 0) "," else "", json.fmtString(att.media_type), json.fmtString(att.data) }) catch {};
+            if (att.name.len > 0) b.print(a, ",\"name\":{f}", .{json.fmtString(att.name)}) catch {};
+            b.append(a, '}') catch {};
+        }
+        b.append(a, ']') catch {};
+    }
     if (out.change) |c| {
         const small = c.after.len <= max_snapshot and (c.before == null or c.before.?.len <= max_snapshot);
         b.print(a, ",\"change\":{{\"path\":{f}", .{json.fmtString(c.path)}) catch {};
@@ -575,6 +585,7 @@ fn finish(p: *Pending, k: *Kernel, r: Result) void {
                 if (json.asStr(c)) |text| {
                     post.content = text;
                     if (json.arr(v, "images").len > 0) post.images = json.get(v, "images").?;
+                    if (json.arr(v, "attachments").len > 0) post.attachments = json.get(v, "attachments").?;
                     if (json.get(v, "change")) |ch| post.files = recordChange(k, pa, p.dc.scope.cwd, ch);
                     if (json.get(v, "read")) |rd| subagent.noteRead(k, p.dc.scope, json.str(rd, "path"), json.str(rd, "hash"));
                 }
@@ -700,6 +711,7 @@ fn deliver(p: *Pending, k: *Kernel) void {
     var out: std.ArrayList(u8) = .empty;
     out.print(sa, "{{\"content\":{f},\"is_error\":{}", .{ json.fmtString(if (p.dc.origin == .plugin) for_caller else content), is_error }) catch {};
     if (post.images != .null and p.dc.origin == .loop) out.print(sa, ",\"images\":{f}", .{json.fmtValue(post.images)}) catch {};
+    if (post.attachments != .null and p.dc.origin == .loop) out.print(sa, ",\"attachments\":{f}", .{json.fmtValue(post.attachments)}) catch {};
     if (post.files != .null) out.print(sa, ",\"files\":{f}", .{json.fmtValue(post.files)}) catch {};
     // a sub-agent's result names its session and usage (recorded on the
     // tool_result event)

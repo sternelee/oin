@@ -33,15 +33,27 @@ def idle(sid):
 
 r = call("initialize", {"protocolVersion": 2, "info": {"name": "t", "version": "0"}, "capabilities": {}})
 print("image capability:", "image" in r["result"]["capabilities"]["session"]["prompt"])
+print("audio capability:", "audio" in r["result"]["capabilities"]["session"]["prompt"])
 r = call("session/new", {"cwd": cwd})
 sid = r["result"]["sessionId"]
 print("commands:", sorted(c["name"] for c in r["result"]["availableCommands"]))
 png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII="
-r = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "edit it"}, {"type": "image", "mimeType": "image/png", "data": png}]})
+wav = "UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA="
+pdf = "JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKJSVFT0YK"
+raw_bin = "UEsDBAoAAAAAAP//AAAAAAAAAAAAAAAAAA=="
+r = call("session/prompt", {"sessionId": sid, "prompt": [
+    {"type": "text", "text": "edit it"},
+    {"type": "image", "mimeType": "image/png", "data": png},
+    {"type": "audio", "mimeType": "audio/wav", "data": wav},
+    {"type": "resource", "resource": {"uri": "file:///docs/spec.pdf", "mimeType": "application/pdf", "blob": pdf}},
+    {"type": "resource", "resource": {"uri": "file:///docs/data.zip", "mimeType": "application/zip", "blob": raw_bin}},
+]})
 print("prompt accepted:", "result" in r)
 pump_until(idle(sid))
 bad = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "x"}, {"type": "image", "mimeType": "image/png", "data": "aGVsbG8="}]})
 print("bad image rejected:", bad.get("error", {}).get("message", ""))
+bad_audio = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "x"}, {"type": "audio", "mimeType": "audio/wav", "data": "aGVsbG8="}]})
+print("bad audio rejected:", bad_audio.get("error", {}).get("message", ""))
 for q in perms:
     tc = q["subject"].get("toolCall", {})
     diff = "".join(c["content"]["text"] for c in tc.get("content", []))

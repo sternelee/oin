@@ -47,7 +47,7 @@ pub fn tokensOf(n_bytes: usize) i64 {
 pub fn blockTokens(a: Allocator, blk: json.Value) i64 {
     const t = json.str(blk, "type");
     if (eql(u8, t, "text")) return tokensOf(json.str(blk, "text").len);
-    if (eql(u8, t, "image") or eql(u8, t, "document")) return image_tokens;
+    if (eql(u8, t, "image") or eql(u8, t, "document") or eql(u8, t, "audio")) return image_tokens;
     if (eql(u8, t, "thinking")) return tokensOf(json.str(blk, "thinking").len);
     if (eql(u8, t, "tool_use")) {
         const input = json.get(blk, "input") orelse json.Value.null;
@@ -55,8 +55,8 @@ pub fn blockTokens(a: Allocator, blk: json.Value) i64 {
         return 8 + tokensOf(json.str(blk, "name").len + n);
     }
     if (eql(u8, t, "tool_result")) {
-        const images: i64 = @intCast(json.arr(blk, "images").len);
-        return 8 + contentTokens(a, json.get(blk, "content") orelse .null) + images * image_tokens;
+        const media_n: i64 = @intCast(json.arr(blk, "images").len + json.arr(blk, "attachments").len);
+        return 8 + contentTokens(a, json.get(blk, "content") orelse .null) + media_n * image_tokens;
     }
     // redacted thinking, server tool blocks, citations: their serialized size
     return tokensOf(if (json.stringify(a, blk)) |x| x.len else |_| 0);
@@ -97,8 +97,8 @@ pub fn eventTokens(a: Allocator, ev: Event) i64 {
     }
     if (eql(u8, k, "assistant")) return 4 + contentTokens(a, json.get(v, "content") orelse .null);
     if (eql(u8, k, "tool_result")) {
-        const images: i64 = @intCast(json.arr(v, "images").len);
-        return 8 + tokensOf(json.str(v, "content").len) + images * image_tokens;
+        const media_n: i64 = @intCast(json.arr(v, "images").len + json.arr(v, "attachments").len);
+        return 8 + tokensOf(json.str(v, "content").len) + media_n * image_tokens;
     }
     if (eql(u8, k, "agent_report")) return 40 + tokensOf(json.str(v, "report").len + json.str(v, "footer").len);
     if (eql(u8, k, "tools_activated")) return @as(i64, @intCast(json.arr(v, "names").len)) * 200;
