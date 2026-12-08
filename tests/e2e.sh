@@ -952,6 +952,31 @@ print(db.execute("select count(*) from sessions where agent='swarm-resolver'").f
 EOF
 )
 check "the late-write rollback leaves one resolver and no worktree" '[ "$resolver_n" = 1 ] && [ "$(cd "$WS6" && git worktree list | wc -l | tr -d " ")" = 1 ]'
+
+# a write after the swarm settled is a plain write: what it read is not a
+# merge base for unrelated later changes (the sharing window is closed)
+WS7="$T/wsw7"; mkdir -p "$WS7"
+(cd "$WS7" && git init -q && git config user.email t@t && git config user.name t && printf 'seed\n' > seed.txt && git add . && git commit -qm init)
+export OI_DB="$T/sw7.db"
+mock sw7 <<'EOF'
+{"tool":"write","input":{"path":"f.txt","content":"one\ntwo\n"}}
+{"text":"made f.txt"}
+{"agent":"swarm","tool":"read","input":{"path":"f.txt"}}
+{"agent":"swarm","text":"read f.txt"}
+{"tool":"bash","input":{"command":"sleep 3"}}
+{"tool":"bash","input":{"command":"printf 'one\nTWO\nthree\n' > f.txt"}}
+{"tool":"write","input":{"path":"f.txt","content":"brand new\n"}}
+{"text":"blind write done"}
+{"text":"woke"}
+EOF
+out=$(cd "$WS7" && printf 'make f.txt\n/swarm read f.txt\ngo\n' | OI_MOCK_SCRIPT="$T/sw7.jsonl" timeout 90 "$OI" --yolo 2>&1); rc=$?
+check "a write after the swarm settled is not merged against its old read" '[ $rc = 0 ] && [ "$(cat "$WS7/f.txt")" = "$(printf "brand new")" ] && ! grep -q "<<<<<<<" "$WS7/f.txt" && ! grep -q "shared workspace" <<<"$out"' "$out"
+check "the settled swarm leaves no resolver and no merge" '[ "$(python3 - "$OI_DB" <<'"'"'EOF'"'"'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+print(db.execute("select count(*) from sessions where agent='"'"'swarm-resolver'"'"'").fetchone()[0])
+EOF
+)" = 0 ]'
 export OI_DB="$OLD_DB"
 
 # ---------------------------------------------------------------------------

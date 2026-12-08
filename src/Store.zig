@@ -474,6 +474,13 @@ pub fn getBlob(s: *Store, a: Allocator, hash: []const u8) Error!?[]const u8 {
     return try a.dupe(u8, st.blob(0));
 }
 
+/// True when the blob store already holds this version.
+pub fn hasBlob(s: *Store, hash: []const u8) Error!bool {
+    var st = try s.db.prepare("SELECT 1 FROM blobs WHERE hash = ?", .{hash});
+    defer st.deinit();
+    return try st.step();
+}
+
 // ---- MCP catalog cache --------------------------------------------------------
 
 pub const CatalogRow = struct {
