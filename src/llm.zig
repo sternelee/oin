@@ -134,6 +134,9 @@ pub const WireRequest = struct {
 /// run on the stream worker: they build `res` in `a` and report deltas
 /// through `text` / `thinking`, which forward to the main thread.
 pub const Call = struct {
+    const PendingKind = enum { none, text, thinking };
+    const DeltaKind = enum { text, thinking };
+
     k: *Kernel,
     a: Allocator,
     model: catalog.Model,
@@ -144,6 +147,15 @@ pub const Call = struct {
     got_output: bool = false,
     done: bool = false,
     retryable_err: bool = false,
+    /// Per-socket-read coalescing buffer so bursts of SSE events in one TCP
+    /// packet cross the worker -> main-thread queue in a single post/emit.
+    pending: std.ArrayList(u8) = .empty,
+    pending_kind: PendingKind = .none,
+
+    pub fn deinitPending(c: *Call) void {
+        c.pending.deinit(std.heap.c_allocator);
+        c.pending_kind = .none;
+    }
 
     pub fn text(c: *Call, s: []const u8) void {
         c.got_output = true;
@@ -159,14 +171,40 @@ pub const Call = struct {
 
     pub fn toolStart(c: *Call) void {
         c.got_output = true;
+        c.flushPending();
     }
 
-    fn deliver(c: *Call, s: []const u8, comptime which: enum { text, thinking }) void {
+    pub fn flushPending(c: *Call) void {
+        if (c.pending.items.len == 0 or c.pending_kind == .none) return;
+        const kind = c.pending_kind;
+        const s = c.pending.items;
+        switch (kind) {
+            .text => c.postDelta(s, .text),
+            .thinking => c.postDelta(s, .thinking),
+            .none => {},
+        }
+        c.pending.clearRetainingCapacity();
+        c.pending_kind = .none;
+    }
+
+    fn deliver(c: *Call, s: []const u8, comptime which: DeltaKind) void {
         const f = switch (which) {
             .text => c.cb.on_text.?,
             .thinking => c.cb.on_thinking.?,
         };
         if (!c.forward) return f(c.cb.ctx, s);
+        const want: PendingKind = if (which == .text) .text else .thinking;
+        if (c.pending_kind != .none and c.pending_kind != want) c.flushPending();
+        c.pending_kind = want;
+        c.pending.appendSlice(std.heap.c_allocator, s) catch {
+            c.flushPending();
+            c.postDelta(s, which);
+            return;
+        };
+        if (c.pending.items.len >= 1024) c.flushPending();
+    }
+
+    fn postDelta(c: *Call, s: []const u8, comptime which: DeltaKind) void {
         c.k.complete(.init(c, struct {
             fn run(call: *Call, _: *Kernel, r: Kernel.Result) void {
                 const g = switch (which) {
@@ -282,10 +320,21 @@ pub fn openCodeSessionHeader(a: Allocator, w: *WireRequest, m: catalog.Model, re
     if (session.len > 0) try w.header(a, "x-opencode-session", session);
 }
 
-/// The output limit for `m`: `requested` (0 = the configured max_tokens),
-/// within the model's own limit.
+/// Fallback output limit when neither `max_tokens` nor the model catalog sets one.
+pub const default_max_tokens: u32 = 64000;
+
+/// The output limit for `m`: `requested` (0 = the configured max_tokens, or
+/// when that is 0, the model's own max_output with a 64000 fallback), clamped
+/// to the model's own limit when known.
 pub fn outputLimit(k: *const Kernel, m: catalog.Model, requested: u32) u32 {
-    var n = if (requested > 0) requested else k.cfg.max_tokens;
+    var n = if (requested > 0)
+        requested
+    else if (k.cfg.max_tokens > 0)
+        k.cfg.max_tokens
+    else if (m.max_output > 0)
+        m.max_output
+    else
+        default_max_tokens;
     if (m.max_output > 0) n = @min(n, m.max_output);
     return n;
 }
@@ -421,10 +470,11 @@ fn adoptRefresh(k: *Kernel, a: Allocator, m: catalog.Model, kind: subscription.K
 /// Null, with `err` set (in `a`), when there is none.
 fn credentialCached(k: *Kernel, a: Allocator, m: catalog.Model, err: *[]const u8) ?Credential {
     const ka = k.arena.allocator();
-    const ref = m.ref(a) catch {
+    var ref_buf: [256]u8 = undefined;
+    const ref = std.fmt.bufPrint(&ref_buf, "{s}/{s}", .{ m.provider, m.id }) catch (m.ref(a) catch {
         err.* = "out of memory";
         return null;
-    };
+    });
     if (k.creds.get(ref)) |c| return c;
     var msg: []const u8 = "";
     const cred = credential(k, ka, m, &msg) catch |e| {
@@ -522,8 +572,14 @@ fn Op(comptime A: type) type {
             k.watchStream(.{ .cancel = op.cancel, .ctx = op, .stop = stop });
         }
 
+        fn flushState(st: *A.State) void {
+            st.call.flushPending();
+        }
+
         fn work(op: *Self) void {
-            op.stream = transport.post(op.k, op.a, op.wreq.url, op.wreq.headers.items, op.wreq.body, sse.Handler.init(&op.state, A.State.onEvent), op.cancel);
+            defer op.call.deinitPending();
+            op.stream = transport.post(op.k, op.a, op.wreq.url, op.wreq.headers.items, op.wreq.body, sse.Handler.initWithFlush(&op.state, A.State.onEvent, flushState), op.cancel);
+            op.call.flushPending();
             op.k.finishJob(.init(op, finished), .success(""));
         }
 
@@ -537,6 +593,10 @@ fn Op(comptime A: type) type {
             }
         }
 
+        /// Frees `op.state` before every exit. Never `defer` it: `settle` runs
+        /// the caller's continuation synchronously, and that may free `op`
+        /// (it lives in the caller's allocator), so a deferred deinit would
+        /// touch freed memory.
         fn finished(op: *Self, k: *Kernel, _: Kernel.Result) void {
             k.unwatchStream(op);
             if (op.future) |*f| if (!op.stopped) f.await(k.io);
@@ -548,7 +608,10 @@ fn Op(comptime A: type) type {
             if (s.cancelled or op.stopped) {
                 res.err = "cancelled";
             } else if (!s.ok()) {
-                if (s.status == 401 and !op.reauthed and !op.call.got_output) if (op.cred.login) |kind| return op.reauth(kind);
+                if (s.status == 401 and !op.reauthed and !op.call.got_output) if (op.cred.login) |kind| {
+                    op.state.deinit();
+                    return op.reauth(kind);
+                };
                 res.err = s.errorMessage(op.a) catch "request failed";
                 res.overflow = isContextOverflow(s.status, s.err_body) or isContextOverflow(s.status, res.err);
                 retry = s.retryable() and !op.call.got_output;
@@ -566,6 +629,8 @@ fn Op(comptime A: type) type {
             } else {
                 op.state.finish();
             }
+            // idempotent: `finish` already freed it on the success path
+            op.state.deinit();
             if (retry and !op.cancel.requested() and op.attempt + 1 < max_attempts) {
                 if (retryDelayMs(k.io, op.attempt + 1, s.retry_after_ms)) |wait| {
                     op.attempt += 1;
@@ -854,4 +919,21 @@ test retryDelayMs {
     try std.testing.expect(d >= 7000 and d <= 8400);
     // too long to wait for
     try std.testing.expectEqual(@as(?i64, null), retryDelayMs(io, 1, 10 * 60_000));
+}
+
+test outputLimit {
+    const t = std.testing;
+    var k: Kernel = undefined;
+    k.cfg = .{ .cwd = ".", .data_dir = ".", .db_path = ":memory:" };
+    const opus: catalog.Model = .{ .provider = "anthropic", .id = "claude-opus-5-5", .max_output = 128000 };
+    const unknown: catalog.Model = .{ .provider = "ollama", .id = "qwen", .max_output = 0 };
+    // default (cfg.max_tokens == 0) uses model's max_output, falling back to 64000
+    try t.expectEqual(@as(u32, 128000), outputLimit(&k, opus, 0));
+    try t.expectEqual(@as(u32, default_max_tokens), outputLimit(&k, unknown, 0));
+    // explicit cfg cap is respected and clamped to model's max_output
+    k.cfg.max_tokens = 32000;
+    try t.expectEqual(@as(u32, 32000), outputLimit(&k, opus, 0));
+    try t.expectEqual(@as(u32, 128000), outputLimit(&k, opus, 128000));
+    k.cfg.max_tokens = 256000;
+    try t.expectEqual(@as(u32, 128000), outputLimit(&k, opus, 0));
 }

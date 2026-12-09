@@ -190,13 +190,23 @@ fn isOpaque(t: []const u8) bool {
 }
 
 pub fn toolId(a: Allocator, id: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (id) |c| {
-        try out.append(a, if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') c else '_');
-        if (out.items.len >= 64) break;
+    if (id.len == 0) return "toolu_empty";
+    const limit = @min(id.len, 64);
+    var clean = id.len <= 64;
+    if (clean) {
+        for (id) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) {
+                clean = false;
+                break;
+            }
+        }
     }
-    if (out.items.len == 0) return "toolu_empty";
-    return out.items;
+    if (clean) return id;
+    const out = try a.alloc(u8, limit);
+    for (id[0..limit], out) |c, *o| {
+        o.* = if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') c else '_';
+    }
+    return out;
 }
 
 fn hasToolAdditions(msgs: json.Value) bool {
@@ -231,12 +241,15 @@ pub const State = struct {
         const call = st.call;
         const a = call.a;
         const res = call.res;
-        const v = json.parseOrNull(a, data) orelse return;
+        var fba_buf: [8192]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
+        const v = json.parseBorrowedOrNull(fba.allocator(), data) orelse
+            (json.parseBorrowedOrNull(a, data) orelse return);
         const typ = json.str(v, "type");
         if (std.mem.eql(u8, typ, "message_start")) {
             const msg = json.get(v, "message") orelse return;
-            res.id = json.str(msg, "id");
-            res.model = json.str(msg, "model");
+            res.id = try a.dupe(u8, json.str(msg, "id"));
+            res.model = try a.dupe(u8, json.str(msg, "model"));
             if (json.get(msg, "usage")) |u| {
                 res.cache_read = json.int(u, "cache_read_input_tokens");
                 res.cache_write = json.int(u, "cache_creation_input_tokens");
@@ -250,8 +263,12 @@ pub const State = struct {
             if (cb != .object) return;
             while (st.blocks.items.len <= idx) try st.blocks.append(a, .{});
             const b = &st.blocks.items[idx];
-            b.* = .{ .obj = try json.shallowCopy(a, cb), .kind = json.str(cb, "type") };
-            if (std.mem.eql(u8, b.kind, "text")) try b.text.appendSlice(a, json.str(cb, "text"));
+            b.text.deinit(std.heap.c_allocator);
+            b.sig.deinit(std.heap.c_allocator);
+            b.partial.deinit(std.heap.c_allocator);
+            const cloned = try json.clone(a, cb);
+            b.* = .{ .obj = cloned, .kind = json.str(cloned, "type") };
+            if (std.mem.eql(u8, b.kind, "text")) try b.text.appendSlice(std.heap.c_allocator, json.str(cloned, "text"));
             if (std.mem.eql(u8, b.kind, "tool_use")) call.toolStart();
             call.got_output = true;
         } else if (std.mem.eql(u8, typ, "content_block_delta")) {
@@ -262,21 +279,21 @@ pub const State = struct {
             const dt = json.str(d, "type");
             if (std.mem.eql(u8, dt, "text_delta")) {
                 const s = json.str(d, "text");
-                try b.text.appendSlice(a, s);
+                try b.text.appendSlice(std.heap.c_allocator, s);
                 call.text(s);
             } else if (std.mem.eql(u8, dt, "thinking_delta")) {
                 const s = json.str(d, "thinking");
-                try b.text.appendSlice(a, s);
+                try b.text.appendSlice(std.heap.c_allocator, s);
                 call.thinking(s);
             } else if (std.mem.eql(u8, dt, "signature_delta")) {
-                try b.sig.appendSlice(a, json.str(d, "signature"));
+                try b.sig.appendSlice(std.heap.c_allocator, json.str(d, "signature"));
             } else if (std.mem.eql(u8, dt, "input_json_delta")) {
-                try b.partial.appendSlice(a, json.str(d, "partial_json"));
+                try b.partial.appendSlice(std.heap.c_allocator, json.str(d, "partial_json"));
             } else if (std.mem.eql(u8, dt, "citations_delta")) {
                 if (json.get(d, "citation")) |cit| {
                     const gop = try b.obj.object.getOrPut(a, "citations");
                     if (!gop.found_existing or gop.value_ptr.* != .array) gop.value_ptr.* = json.emptyArray(a);
-                    try gop.value_ptr.array.append(cit);
+                    try gop.value_ptr.array.append(try json.clone(a, cit));
                 }
             }
         } else if (std.mem.eql(u8, typ, "content_block_stop")) {
@@ -284,16 +301,22 @@ pub const State = struct {
             if (idx >= st.blocks.items.len) return;
             const b = &st.blocks.items[idx];
             if (std.mem.eql(u8, b.kind, "text")) {
-                try b.obj.object.put(a, "text", .{ .string = b.text.items });
+                try b.obj.object.put(a, "text", .{ .string = try a.dupe(u8, b.text.items) });
             } else if (std.mem.eql(u8, b.kind, "thinking")) {
-                try b.obj.object.put(a, "thinking", .{ .string = b.text.items });
-                if (b.sig.items.len > 0) try b.obj.object.put(a, "signature", .{ .string = b.sig.items });
+                try b.obj.object.put(a, "thinking", .{ .string = try a.dupe(u8, b.text.items) });
+                if (b.sig.items.len > 0) try b.obj.object.put(a, "signature", .{ .string = try a.dupe(u8, b.sig.items) });
             } else if (std.mem.eql(u8, b.kind, "tool_use") or std.mem.eql(u8, b.kind, "server_tool_use")) {
                 try b.obj.object.put(a, "input", call.parseToolInput(json.str(b.obj, "id"), b.partial.items));
             }
+            b.text.deinit(std.heap.c_allocator);
+            b.text = .empty;
+            b.sig.deinit(std.heap.c_allocator);
+            b.sig = .empty;
+            b.partial.deinit(std.heap.c_allocator);
+            b.partial = .empty;
         } else if (std.mem.eql(u8, typ, "message_delta")) {
             if (json.get(v, "delta")) |d| {
-                if (json.str(d, "stop_reason").len > 0) res.stop_reason = json.str(d, "stop_reason");
+                if (json.str(d, "stop_reason").len > 0) res.stop_reason = try a.dupe(u8, json.str(d, "stop_reason"));
             }
             if (json.get(v, "usage")) |u| {
                 if (json.str(u, "speed").len > 0) res.fast = std.mem.eql(u8, json.str(u, "speed"), "fast");
@@ -315,7 +338,19 @@ pub const State = struct {
         }
     }
 
+    pub fn deinit(st: *State) void {
+        for (st.blocks.items) |*b| {
+            b.text.deinit(std.heap.c_allocator);
+            b.text = .empty;
+            b.sig.deinit(std.heap.c_allocator);
+            b.sig = .empty;
+            b.partial.deinit(std.heap.c_allocator);
+            b.partial = .empty;
+        }
+    }
+
     pub fn finish(st: *State) void {
+        defer st.deinit();
         const res = st.call.res;
         if (res.content == .null) res.content = json.emptyArray(st.call.a);
         for (st.blocks.items) |b| {

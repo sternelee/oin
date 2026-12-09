@@ -391,9 +391,19 @@ pub const OpenError = error{ OpenFailed, OutOfMemory };
 /// A message explaining why `open` (or another fallible kernel call) failed.
 pub const Diagnostic = config.Diagnostic;
 
+pub const OpenOptions = struct {
+    load_catalog_cache: bool = true,
+    load_library: bool = true,
+    resolve_model: bool = true,
+};
+
 /// Opens the kernel. `cfg` strings must outlive the kernel; they are
 /// copied into its arena.
 pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: config.Config, diag: *Diagnostic) OpenError!*Kernel {
+    return openWith(gpa, io, env, cfg, .{}, diag);
+}
+
+pub fn openWith(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: config.Config, opts: OpenOptions, diag: *Diagnostic) OpenError!*Kernel {
     const k = try gpa.create(Kernel);
     errdefer gpa.destroy(k);
     k.* = .{
@@ -435,7 +445,7 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
     } else |_| {}
 
     k.catalog.init(a);
-    k.catalog.loadCache(a, io, env, false);
+    if (opts.load_catalog_cache) k.catalog.loadCache(a, io, env, false);
     @import("subscription.zig").loadModels(&k.catalog, a, io, env);
     k.catalog.applyBaseUrlEnv(a, env) catch {};
     if (cfg.providers) |p| {
@@ -451,15 +461,25 @@ pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, cfg: co
             return error.OpenFailed;
         };
     }
-    k.setModel(cfg.model, diag) catch {
-        if (k.mock == null) return error.OpenFailed;
-        k.model = .{ .provider = "mock", .id = "mock", .api = .anthropic_messages, .reasoning = true, .max_output = 64000, .images = true, .pdf = true, .audio = true };
-    };
+    if (opts.resolve_model) {
+        k.setModel(cfg.model, diag) catch {
+            if (k.mock == null) return error.OpenFailed;
+            k.model = .{ .provider = "mock", .id = "mock", .api = .anthropic_messages, .reasoning = true, .max_output = 64000, .images = true, .pdf = true, .audio = true };
+        };
+    }
     k.base = try Scope.create(k, .{ .sid = "" });
-    k.agents.loadProfiles(k);
-    k.commands.load(k);
-    k.skills.load(k);
+    if (opts.load_library) {
+        k.agents.loadProfiles(k);
+        k.commands.load(k);
+        k.skills.load(k);
+    }
     return k;
+}
+
+/// Ensures the cached model catalog on disk has been merged (no-op if already loaded).
+pub fn ensureCatalogLoaded(k: *Kernel) void {
+    if (k.catalog.loaded) return;
+    k.reloadCatalog();
 }
 
 /// Reloads agent profiles, custom commands and skills from disk (`/reload`).
@@ -501,6 +521,7 @@ pub fn close(k: *Kernel) void {
     k.child_env.deinit();
     k.sinks.deinit(k.gpa);
     k.queue.items.deinit(k.gpa);
+    k.queue.batch.deinit(k.gpa);
     k.arena.deinit();
     k.gpa.destroy(k);
 }
@@ -575,6 +596,9 @@ fn catalogDone(k: *Kernel, _: *Kernel, r: Result) void {
 /// Switches the model the loop talks to. An unknown ref triggers a one-time
 /// refresh of oi's model catalog (unless OI_OFFLINE is set).
 pub fn setModel(k: *Kernel, ref: []const u8, diag: *Diagnostic) error{OpenFailed}!void {
+    if (!k.catalog.loaded and k.catalog.resolveExact(ref) == null) {
+        k.ensureCatalogLoaded();
+    }
     var m = k.catalog.resolve(ref);
     if (m == null and !k.catalog.loaded and util.getenv(k.env, "OI_OFFLINE").len == 0) {
         refreshCatalog(k) catch {};
@@ -595,17 +619,11 @@ pub fn setModel(k: *Kernel, ref: []const u8, diag: *Diagnostic) error{OpenFailed
 /// The model that produced the last assistant turn on a session's branch
 /// ("" when none). Allocated in `a`.
 pub fn sessionLastModel(k: *Kernel, a: Allocator, sid: []const u8) []const u8 {
-    const path = k.store.headPath(a, sid) catch return "";
-    var i = path.len;
-    while (i > 0) {
-        i -= 1;
-        if (!std.mem.eql(u8, path[i].kind, "assistant")) continue;
-        const v = json.parseOrNull(a, path[i].payload) orelse return "";
-        const src = json.str(v, "src");
-        const bar = std.mem.findScalar(u8, src, '|') orelse return "";
-        return src[bar + 1 ..];
-    }
-    return "";
+    const ev = (k.store.latestEventOnHeadPath(a, sid, "assistant") catch return "") orelse return "";
+    const v = json.parseOrNull(a, ev.payload) orelse return "";
+    const src = json.str(v, "src");
+    const bar = std.mem.findScalar(u8, src, '|') orelse return "";
+    return src[bar + 1 ..];
 }
 
 pub fn newSession(k: *Kernel, a: Allocator) Store.Error![]const u8 {
@@ -820,6 +838,10 @@ pub const Queue = struct {
     mu: Io.Mutex = .init,
     cond: Io.Condition = .init,
     items: std.ArrayList(Completion) = .empty,
+    /// Reusable drain buffer (main thread only) so `pumpFor` does 0 allocs/tick.
+    batch: std.ArrayList(Completion) = .empty,
+    /// Set by `wake()` under `mu` so signals arriving before wait aren't lost.
+    woken: bool = false,
 };
 
 pub const Completion = struct {
@@ -931,24 +953,41 @@ fn housekeeping(k: *Kernel) void {
     k.agents.tick(k);
 }
 
-/// Pumps for up to `ms` milliseconds (or until a completion batch ran).
+/// Pumps for up to `ms` milliseconds (or until a completion batch or `wake()` arrives).
 /// For servers whose main thread also waits on client commands.
 pub fn pumpFor(k: *Kernel, ms: i64) void {
-    var batch: std.ArrayList(Completion) = .empty;
-    defer batch.deinit(k.gpa);
     k.housekeeping();
     if (k.tick_hook) |h| h.func(h.ctx, k);
     k.queue.mu.lockUncancelable(k.io);
-    if (k.queue.items.items.len == 0) {
-        k.queue.cond.waitTimeout(k.io, &k.queue.mu, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+    if (k.queue.items.items.len == 0 and !k.queue.woken) {
+        if (ms < 0) {
+            k.queue.cond.waitUncancelable(k.io, &k.queue.mu);
+        } else if (ms > 0) {
+            k.queue.cond.waitTimeout(k.io, &k.queue.mu, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+        }
     }
-    std.mem.swap(std.ArrayList(Completion), &batch, &k.queue.items);
+    k.queue.woken = false;
+    std.mem.swap(std.ArrayList(Completion), &k.queue.batch, &k.queue.items);
     k.queue.mu.unlock(k.io);
-    for (batch.items) |c| {
+    for (k.queue.batch.items) |c| {
         if (c.from_job) k.inflight -= 1;
         c.cont.run(k, c.result);
         k.gpa.free(c.result.text);
     }
+    k.queue.batch.clearRetainingCapacity();
+}
+
+/// Like `pumpFor`, but when completely idle (no active work, timers, or hooks)
+/// blocks until `wake()` or a completion arrives instead of busy-polling.
+pub fn pumpSmart(k: *Kernel, active_ms: i64) void {
+    const js = if (k.ext) |e| e.vtable.pending(e.ptr) else false;
+    const active = k.inflight > 0 or js or k.asks.items.len > 0 or k.agents.queued() > 0 or k.tick_hook != null;
+    if (active) {
+        k.pumpFor(active_ms);
+        return;
+    }
+    const wait_ms: i64 = k.timerDueIn() orelse -1;
+    k.pumpFor(wait_ms);
 }
 
 /// Milliseconds until the next plugin timer is due (0 when one is due
@@ -962,7 +1001,10 @@ pub fn timerDueIn(k: *Kernel) ?i64 {
 
 /// Wakes a thread blocked in `pumpFor` / `pumpUntil`. Safe from any thread.
 pub fn wake(k: *Kernel) void {
+    k.queue.mu.lockUncancelable(k.io);
+    k.queue.woken = true;
     k.queue.cond.signal(k.io);
+    k.queue.mu.unlock(k.io);
 }
 
 /// Runs queued continuations without waiting.

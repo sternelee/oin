@@ -201,7 +201,10 @@ pub const State = struct {
         const call = st.call;
         const a = call.a;
         const res = call.res;
-        const v = json.parseOrNull(a, data) orelse return;
+        var fba_buf: [8192]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
+        const v = json.parseBorrowedOrNull(fba.allocator(), data) orelse
+            (json.parseBorrowedOrNull(a, data) orelse return);
         var typ = json.str(v, "type");
         if (typ.len == 0) typ = event;
         const idx: usize = @intCast(std.math.clamp(json.int(v, "output_index"), 0, 1 << 20));
@@ -213,46 +216,46 @@ pub const State = struct {
         }.f;
         if (is(typ, &.{ "response.created", "response.in_progress" })) {
             const r = json.get(v, "response") orelse .null;
-            if (json.str(r, "id").len > 0) res.id = json.str(r, "id");
-            if (json.str(r, "model").len > 0) res.model = json.str(r, "model");
+            if (json.str(r, "id").len > 0) res.id = try a.dupe(u8, json.str(r, "id"));
+            if (json.str(r, "model").len > 0) res.model = try a.dupe(u8, json.str(r, "model"));
         } else if (eql(u8, typ, "response.output_item.added")) {
             const item = json.get(v, "item") orelse .null;
             const it = try st.itemAt(idx);
-            it.kind = json.str(item, "type");
-            it.call_id = json.str(item, "call_id");
-            it.name = json.str(item, "name");
+            it.kind = try a.dupe(u8, json.str(item, "type"));
+            it.call_id = try a.dupe(u8, json.str(item, "call_id"));
+            it.name = try a.dupe(u8, json.str(item, "name"));
             if (eql(u8, it.kind, "function_call")) call.toolStart();
         } else if (is(typ, &.{ "response.reasoning_summary_text.delta", "response.reasoning_text.delta" })) {
             const s = json.str(v, "delta");
-            try (try st.itemAt(idx)).text.appendSlice(a, s);
+            try (try st.itemAt(idx)).text.appendSlice(std.heap.c_allocator, s);
             call.thinking(s);
         } else if (eql(u8, typ, "response.reasoning_summary_part.done")) {
-            try (try st.itemAt(idx)).text.appendSlice(a, "\n\n");
+            try (try st.itemAt(idx)).text.appendSlice(std.heap.c_allocator, "\n\n");
         } else if (eql(u8, typ, "response.output_text.delta")) {
             const s = json.str(v, "delta");
-            try (try st.itemAt(idx)).text.appendSlice(a, s);
+            try (try st.itemAt(idx)).text.appendSlice(std.heap.c_allocator, s);
             call.text(s);
         } else if (eql(u8, typ, "response.refusal.delta")) {
             const s = json.str(v, "delta");
-            try (try st.itemAt(idx)).text.appendSlice(a, s);
+            try (try st.itemAt(idx)).text.appendSlice(std.heap.c_allocator, s);
             st.refusal = true;
             call.text(s);
         } else if (eql(u8, typ, "response.function_call_arguments.delta")) {
-            try (try st.itemAt(idx)).args.appendSlice(a, json.str(v, "delta"));
+            try (try st.itemAt(idx)).args.appendSlice(std.heap.c_allocator, json.str(v, "delta"));
         } else if (eql(u8, typ, "response.output_item.done")) {
             const item = json.get(v, "item") orelse .null;
             const it = try st.itemAt(idx);
-            if (it.kind.len == 0) it.kind = json.str(item, "type");
+            if (it.kind.len == 0) it.kind = try a.dupe(u8, json.str(item, "type"));
             const item_id = json.str(item, "id");
-            const oid: ?[]const u8 = if (item_id.len > 0) item_id else null;
+            const oid: ?[]const u8 = if (item_id.len > 0) try a.dupe(u8, item_id) else null;
             if (eql(u8, it.kind, "reasoning")) {
                 it.block = try json.object(a, .{
                     .type = "thinking",
                     .thinking = try a.dupe(u8, util.trimSpace(it.text.items)),
-                    ._openai_item = item, // verbatim, incl. encrypted_content
+                    ._openai_item = try json.clone(a, item), // verbatim, incl. encrypted_content
                 });
             } else if (eql(u8, it.kind, "message")) {
-                var text: []const u8 = try a.dupe(u8, it.text.items);
+                var text: []const u8 = if (it.text.items.len > 0) try a.dupe(u8, it.text.items) else "";
                 if (text.len == 0) {
                     // text only in the final item (no deltas seen)
                     var tb: std.ArrayList(u8) = .empty;
@@ -264,23 +267,29 @@ pub const State = struct {
                 }
                 it.block = try json.object(a, .{ .type = "text", .text = text, ._openai_id = oid });
             } else if (eql(u8, it.kind, "function_call")) {
-                var args = json.str(item, "arguments");
-                if (args.len == 0) args = it.args.items;
-                var call_id = json.str(item, "call_id");
-                if (call_id.len == 0) call_id = it.call_id;
+                const item_args = json.str(item, "arguments");
+                const args = if (item_args.len > 0) item_args else it.args.items;
+                const item_cid = json.str(item, "call_id");
+                const call_id = if (item_cid.len > 0) try a.dupe(u8, item_cid) else it.call_id;
+                const item_name = json.str(item, "name");
+                const name = if (item_name.len > 0) try a.dupe(u8, item_name) else it.name;
                 it.block = try json.object(a, .{
                     .type = "tool_use",
                     .id = call_id,
-                    .name = json.strOr(item, "name", it.name),
+                    .name = name,
                     .input = call.parseToolInput(call_id, args),
                     ._openai_id = oid,
                 });
             }
+            it.text.deinit(std.heap.c_allocator);
+            it.text = .empty;
+            it.args.deinit(std.heap.c_allocator);
+            it.args = .empty;
             // web_search_call etc. are not used by oi
         } else if (is(typ, &.{ "response.completed", "response.incomplete", "response.done" })) {
             const r = json.get(v, "response") orelse .null;
-            st.status = json.str(r, "status");
-            st.reason = json.str(json.get(r, "incomplete_details") orelse .null, "reason");
+            st.status = try a.dupe(u8, json.str(r, "status"));
+            st.reason = try a.dupe(u8, json.str(json.get(r, "incomplete_details") orelse .null, "reason"));
             // the tier that actually ran (priority may fall back to default)
             res.fast = std.mem.eql(u8, json.str(r, "service_tier"), "priority");
             if (json.get(r, "usage")) |u| {
@@ -299,7 +308,17 @@ pub const State = struct {
         }
     }
 
+    pub fn deinit(st: *State) void {
+        for (st.items.items) |*it| {
+            it.text.deinit(std.heap.c_allocator);
+            it.text = .empty;
+            it.args.deinit(std.heap.c_allocator);
+            it.args = .empty;
+        }
+    }
+
     pub fn finish(st: *State) void {
+        defer st.deinit();
         const res = st.call.res;
         if (res.content == .null) res.content = json.emptyArray(st.call.a);
         var has_calls = false;

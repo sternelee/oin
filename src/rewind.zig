@@ -172,6 +172,8 @@ pub fn apply(k: *Kernel, a: Allocator, p: Plan, force: bool) Store.Error!Outcome
     var restored: std.ArrayList([]const u8) = .empty;
     var conflicts: std.ArrayList([]const u8) = .empty;
     var failed: std.ArrayList([]const u8) = .empty;
+    var blob_arena: std.heap.ArenaAllocator = .init(k.gpa);
+    defer blob_arena.deinit();
     for (p.actions) |act| {
         // recorded paths are data (an imported checkpoint can carry any):
         // restore only inside the workspace, never through a symlink or
@@ -180,20 +182,34 @@ pub fn apply(k: *Kernel, a: Allocator, p: Plan, force: bool) Store.Error!Outcome
             try failed.append(a, act.path);
             continue;
         };
-        const current = Io.Dir.cwd().readFileAlloc(k.io, target_path, a, .limited(1 << 30)) catch |e| switch (e) {
-            error.FileNotFound => null,
-            else => {
-                try failed.append(a, act.path);
+        if (!force) {
+            const matches = if (act.expect) |h| blk: {
+                const got = streamFileHash(k.io, target_path) catch |e| switch (e) {
+                    error.FileNotFound => break :blk false,
+                    else => {
+                        try failed.append(a, act.path);
+                        continue;
+                    },
+                };
+                break :blk std.mem.eql(u8, &got, h);
+            } else blk: {
+                _ = Io.Dir.cwd().statFile(k.io, target_path, .{}) catch |e| switch (e) {
+                    error.FileNotFound => break :blk true,
+                    else => {
+                        try failed.append(a, act.path);
+                        continue;
+                    },
+                };
+                break :blk false;
+            };
+            if (!matches) {
+                try conflicts.append(a, act.path);
                 continue;
-            },
-        };
-        const matches = if (act.expect) |h| (if (current) |c| std.mem.eql(u8, &Store.hashOf(c), h) else false) else current == null;
-        if (!matches and !force) {
-            try conflicts.append(a, act.path);
-            continue;
+            }
         }
         if (act.target) |h| {
-            const data = (try k.store.getBlob(a, h)) orelse {
+            _ = blob_arena.reset(.{ .retain_with_limit = 256 * 1024 });
+            const data = (try k.store.getBlob(blob_arena.allocator(), h)) orelse {
                 try failed.append(a, act.path);
                 continue;
             };
@@ -212,7 +228,24 @@ pub fn apply(k: *Kernel, a: Allocator, p: Plan, force: bool) Store.Error!Outcome
         }
         try restored.append(a, act.path);
     }
+    k.store.releaseMemory();
     return .{ .restored = restored.items, .conflicts = conflicts.items, .failed = failed.items };
+}
+
+fn streamFileHash(io: Io, path: []const u8) ![64]u8 {
+    var f = try Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    var fr = f.readerStreaming(io, &.{});
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = try fr.interface.readSliceShort(&buf);
+        if (n == 0) break;
+        hasher.update(buf[0..n]);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 /// The canonical path a restore may write, or null: inside the

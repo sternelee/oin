@@ -29,7 +29,7 @@ Sending secrets or private code outside the project, and turning off oi's own re
 
 A blocked call doesn't run. The agent gets the reason and looks for another way. After 3 blocks in a row, or 20 in a session, oi asks you instead; approving the call resumes auto mode. If the reviewer fails or gives no verdict, oi asks you too. With nobody to ask (`oi -p` without a terminal), the call is denied.
 
-The reviewer runs at low effort on one mid-tier model per provider, whatever model the session uses, and on the session's own provider so the same key works:
+The reviewer runs in two stages — a fast `low`-effort check, followed by a `medium`-effort closer look only when flagged — on one mid-tier model per provider, whatever model the session uses, and on the session's own provider so the same key works:
 
 | Session provider | Reviewer |
 |---|---|

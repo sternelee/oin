@@ -535,7 +535,7 @@ pub fn offered(k: *const Kernel, s: *const Scope) bool {
 pub fn toolSchema(k: *Kernel, a: Allocator) Allocator.Error!json.Value {
     const profiles = k.agents.profiles.items;
     var desc: std.ArrayList(u8) = .empty;
-    try desc.appendSlice(a, "Delegate a self-contained task to a sub-agent. It sees only `task` (not this conversation) and returns one report. Calls in one turn run in parallel. Use for broad searches and independent reviews or fixes; do small lookups yourself. Parallel writers need disjoint files or isolation \"worktree\". background: the report arrives later as a message. Follow up with {to: id, task} or {to: id, stop: true}.");
+    try desc.appendSlice(a, "Delegate a self-contained task to a sub-agent (sees only `task`, returns one report; parallel within a turn). Use for broad searches or independent work; do small lookups yourself. Parallel writers need disjoint files or isolation \"worktree\". background reports arrive later. Follow up: {to, task} or {to, stop: true}.");
     if (k.cfg.subagents == .explicit) try desc.appendSlice(a, " Only use this tool when the user explicitly asks for sub-agents or delegation.");
     try desc.appendSlice(a, "\nTypes:");
     const terse = profiles.len > 8;
@@ -552,6 +552,7 @@ pub fn toolSchema(k: *Kernel, a: Allocator) Allocator.Error!json.Value {
             .description = .{ .type = "string", .description = "3-6 words for the user" },
             .task = .{ .type = "string", .description = "complete instructions: goal, paths, constraints, what to report" },
             .type = try json.object(a, .{ .type = "string", .@"enum" = names }),
+            .effort = try json.object(a, .{ .type = "string", .@"enum" = try json.from(a, @as([]const []const u8, &config.effort_levels)) }),
             .context = .{ .type = "string", .@"enum" = .{ "fresh", "fork" }, .description = "fork: start from this whole conversation" },
             .background = .{ .type = "boolean" },
             .isolation = .{ .type = "string", .@"enum" = .{ "none", "worktree" } },
@@ -594,6 +595,8 @@ pub const Child = struct {
     conflict_path: []const u8 = "",
     conflict_sids: []const []const u8 = &.{},
     turn: ?*Turn = null,
+    /// Monotonic start time of the child's run (0 while queued).
+    started_ms: i64 = 0,
     result: agent.TurnResult = .{},
     /// Follow-up tasks waiting for the next step boundary (steer events).
     steer: std.ArrayList([]const u8) = .empty,
@@ -604,6 +607,7 @@ pub const Child = struct {
     fn run(c: *Child) void {
         const k = c.k;
         c.state = .running;
+        c.started_ms = util.monoMs(k.io);
         k.agents.running += 1;
         k.emitFor(c.scope, .{ .kind = .agent_start, .text = c.description, .tool_name = c.agent, .raw = c.text orelse "" });
         c.turn = Turn.start(k, c.scope, .{ .text = c.text, .on_done = .init(c, turnDone) }) catch |e| {
@@ -685,10 +689,12 @@ pub const Child = struct {
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
         var b3: [32]u8 = undefined;
-        return std.fmt.allocPrint(a, "[agent {s}{s} · {s} · {d} step{s} · {s} in ({s} cached) / {s} out · ${d:.2} · id {s}]", .{
-            c.agent,                       if (c.background) " (background)" else "", r.stop_reason,                       r.steps,
-            if (r.steps == 1) "" else "s", util.humanTokens(&b1, r.tokens_in),        util.humanTokens(&b2, r.cache_read), util.humanTokens(&b3, r.tokens_out),
-            r.cost_usd,                    c.id,
+        var b4: [32]u8 = undefined;
+        const elapsed = if (c.started_ms > 0) util.monoMs(c.k.io) - c.started_ms else 0;
+        return std.fmt.allocPrint(a, "[agent {s}{s} · {s} · {d} step{s} · {s} · {s} in ({s} cached) / {s} out · ${d:.2} · id {s}]", .{
+            c.agent,                             if (c.background) " (background)" else "", r.stop_reason,                       r.steps,
+            if (r.steps == 1) "" else "s",       util.humanDuration(&b4, elapsed),          util.humanTokens(&b1, r.tokens_in),  util.humanTokens(&b2, r.cache_read),
+            util.humanTokens(&b3, r.tokens_out), r.cost_usd,                                c.id,
         });
     }
 
@@ -796,6 +802,13 @@ pub fn start(k: *Kernel, dc: dispatch.Ctx, input: json.Value, cont: Cont) void {
         model = k.catalog.resolve(prof.model) orelse
             return k.complete(cont, .failure(std.fmt.allocPrint(a, "agent {s}: unknown model \"{s}\"", .{ prof.name, prof.model }) catch "unknown model"));
     }
+    const effort_in = json.str(input, "effort");
+    if (effort_in.len > 0) {
+        const valid = for (config.effort_levels) |lvl| {
+            if (std.mem.eql(u8, lvl, effort_in)) break true;
+        } else false;
+        if (!valid) return k.complete(cont, .failure("effort must be one of none, minimal, low, medium, high, xhigh, max"));
+    }
     const schema_text: []const u8 = if (json.get(input, "output_schema")) |sv| (json.stringify(a, sv) catch "") else "";
 
     _ = spawn(k, a, .{
@@ -808,6 +821,7 @@ pub fn start(k: *Kernel, dc: dispatch.Ctx, input: json.Value, cont: Cont) void {
         .worktree = worktree,
         .background = background,
         .model = model,
+        .effort = effort_in,
         .schema = schema_text,
     }, cont) catch |e| k.complete(cont, .failure(switch (e) {
         error.OutOfMemory => "out of memory",
@@ -829,6 +843,7 @@ const Spawn = struct {
     worktree: bool,
     background: bool,
     model: catalog.Model,
+    effort: []const u8 = "",
     schema: []const u8,
     /// Use this child id (swarm entries need the id before spawn starts).
     id: []const u8 = "",
@@ -874,18 +889,11 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
     var fork_result: ?[]const u8 = null;
     if (sp.context == .fork) {
         // the parent's assistant turn holding this call: the fork starts there
-        const path = k.store.headPath(a, parent.sid) catch return error.Store;
-        var i = path.len;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u8, path[i].kind, "assistant")) {
-                head = path[i].id;
-                break;
-            }
-        }
-        if (head.len == 0) return error.Store;
-        fork_result = try std.fmt.allocPrint(a, "You are now a forked sub-agent ({s}) handling this call. Everything above is shared history; the parent continues without you and sees only your final message, which becomes this call's result. Your task:\n\n{s}{s}{s}", .{
-            prof.name,                                                                sp.task,
+        const ev = (k.store.latestEventOnHeadPath(a, parent.sid, "assistant") catch return error.Store) orelse return error.Store;
+        head = ev.id;
+        fork_result = try std.fmt.allocPrint(a, "You are now a forked sub-agent ({s}) handling this call. Everything above is shared history; the parent continues without you and sees only your final message, which becomes this call's result. Step budget: {d} steps. Your task:\n\n{s}{s}{s}", .{
+            prof.name,                                                                prof.max_steps,
+            sp.task,
             if (prof.body.len > 0) "\n\nInstructions for this agent type:\n" else "", prof.body,
         });
     }
@@ -920,12 +928,18 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
     if (sp.schema.len > 0) {
         instructions = try std.fmt.allocPrint(a, "{s}{s}Your final message must be a single JSON value (no prose around it) matching this JSON Schema:\n{s}", .{ instructions, if (instructions.len > 0) "\n\n" else "", sp.schema });
     }
+    const child_effort: ?[]const u8 = if (sp.effort.len > 0)
+        sp.effort
+    else if (prof.effort.len > 0 and sp.context == .fresh)
+        prof.effort
+    else
+        null;
     const label = try std.fmt.allocPrint(a, "{s} · {s}", .{ prof.name, sp.description });
     const scope = try Scope.create(k, .{
         .sid = child_id,
         .cwd = cwd,
         .model = sp.model,
-        .effort = if (prof.effort.len > 0 and sp.context == .fresh) prof.effort else null,
+        .effort = child_effort,
         .policy = policy,
         .agent = prof.name,
         .label = label,

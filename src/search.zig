@@ -67,19 +67,26 @@ pub const Env = struct {
 /// Whether a file the walker found may be shown: not a credential store
 /// (symlinks resolved), and no deny or ask rule covers it. Counts skips.
 fn allowed(a: Allocator, e: *const Env, abs: []const u8, kind: Io.File.Kind, skipped: *usize) bool {
+    var stack_buf: [8192]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&stack_buf);
+    const sa = fba.allocator();
     var target = abs;
-    if (kind == .sym_link) target = gate.canonicalPath(a, e.io, e.env, e.cwd, abs) catch {
+    if (kind == .sym_link) target = gate.canonicalPath(sa, e.io, e.env, e.cwd, abs) catch
+        (gate.canonicalPath(a, e.io, e.env, e.cwd, abs) catch {
         skipped.* += 1;
         return false;
-    };
-    if (gate.isSensitive(a, e.env, target) or gate.isSensitive(a, e.env, abs)) {
+    });
+    if (gate.isSensitive(sa, e.env, target) or (target.ptr != abs.ptr and gate.isSensitive(sa, e.env, abs))) {
         skipped.* += 1;
         return false;
     }
     if (e.rules.len > 0) {
         const home = util.homeDir(e.env);
         for ([_][]const u8{ abs, target }) |p| {
-            if (rules_mod.blocksRead(a, e.rules, e.tool, p, e.cwd, home) catch null) |_| {
+            fba.reset();
+            const blocked = rules_mod.blocksRead(sa, e.rules, e.tool, p, e.cwd, home) catch
+                (rules_mod.blocksRead(a, e.rules, e.tool, p, e.cwd, home) catch null);
+            if (blocked != null) {
                 skipped.* += 1;
                 return false;
             }
@@ -152,7 +159,7 @@ pub fn globTool(a: Allocator, e: Env, input: json.Value) tools.Output {
         start = util.join(a, &.{ start, seg }) catch return oom;
         sub = sub[slash + 1 ..];
     }
-    var w = glob.Walker.init(a, e.io, start, .{ .skip_dir_ctx = @constCast(&e), .skip_dir = skipSensitive }) catch |x|
+    var w = glob.Walker.init(std.heap.c_allocator, e.io, start, .{ .skip_dir_ctx = @constCast(&e), .skip_dir = skipSensitive }) catch |x|
         return tools.Output.errFmt(a, "cannot search {s}: {s}", .{ json.strOr(input, "path", "."), @errorName(x) });
     defer w.deinit();
     var files: std.ArrayList(File) = .empty;
@@ -204,6 +211,17 @@ const Job = struct {
     /// Files left out by policy (credential stores, deny / ask rules).
     skipped: usize = 0,
     total_matches: usize = 0,
+    /// Reusable scratch buffers backed by c_allocator so per-file reads don't
+    /// accumulate in the job ArenaAllocator across large repositories.
+    read_buf: std.ArrayList(u8) = .empty,
+    starts_buf: std.ArrayList(usize) = .empty,
+    hit_buf: std.ArrayList(bool) = .empty,
+
+    fn deinitScratch(j: *Job) void {
+        j.read_buf.deinit(std.heap.c_allocator);
+        j.starts_buf.deinit(std.heap.c_allocator);
+        j.hit_buf.deinit(std.heap.c_allocator);
+    }
 
     fn room(j: *Job) bool {
         return j.produced < j.offset + j.limit;
@@ -221,13 +239,46 @@ const Job = struct {
     }
 
     fn searchFile(j: *Job, abs: []const u8, shown: []const u8) void {
-        const data = Io.Dir.cwd().readFileAlloc(j.e.io, abs, j.a, .limited(max_file_bytes)) catch return;
-        defer j.a.free(data);
-        if (std.mem.findScalar(u8, data[0..@min(data.len, binary_probe)], 0) != null) return;
+        var f = Io.Dir.cwd().openFile(j.e.io, abs, .{}) catch return;
+        defer f.close(j.e.io);
+        const st = f.stat(j.e.io) catch return;
+        if (st.size == 0 or st.size > max_file_bytes) return;
+        const size: usize = @intCast(st.size);
+
+        // Read first 8 KiB probe to skip binary files without reading megabytes.
+        var probe: [binary_probe]u8 = undefined;
+        var fr = f.readerStreaming(j.e.io, &.{});
+        const p_len = readUpTo(&fr.interface, probe[0..@min(size, binary_probe)]);
+        if (p_len == 0) return;
+        if (std.mem.findScalar(u8, probe[0..p_len], 0) != null) return;
+
+        var data: []const u8 = probe[0..p_len];
+        if (size > p_len) {
+            j.read_buf.clearRetainingCapacity();
+            j.read_buf.ensureTotalCapacity(std.heap.c_allocator, size) catch return;
+            j.read_buf.appendSliceAssumeCapacity(probe[0..p_len]);
+            while (j.read_buf.items.len < max_file_bytes) {
+                const spare = j.read_buf.unusedCapacitySlice();
+                if (spare.len == 0) {
+                    j.read_buf.ensureUnusedCapacity(std.heap.c_allocator, 64 * 1024) catch return;
+                    continue;
+                }
+                const want = @min(spare.len, max_file_bytes - j.read_buf.items.len);
+                const got = readUpTo(&fr.interface, spare[0..want]);
+                if (got == 0) break;
+                j.read_buf.items.len += got;
+            }
+            data = j.read_buf.items;
+        }
+        defer if (j.read_buf.capacity > 1 << 20) {
+            j.read_buf.deinit(std.heap.c_allocator);
+            j.read_buf = .empty;
+        };
+
         switch (j.mode) {
             .files_with_matches => if (j.anyMatch(data)) {
                 j.matched_files += 1;
-                j.files.append(j.a, .{ .display = j.a.dupe(u8, shown) catch return, .mtime = mtimeOf(j.e.io, abs) }) catch {};
+                j.files.append(j.a, .{ .display = j.a.dupe(u8, shown) catch return, .mtime = st.mtime.toNanoseconds() }) catch {};
             },
             .count => {
                 const n = j.countMatches(data);
@@ -241,9 +292,9 @@ const Job = struct {
     }
 
     fn anyMatch(j: *Job, data: []const u8) bool {
-        if (j.multiline) return j.m.find(data, 0) != null;
+        if (j.multiline) return j.m.isMatch(data);
         var it = std.mem.splitScalar(u8, data, '\n');
-        while (it.next()) |l| if (j.m.find(l, 0) != null) return true;
+        while (it.next()) |l| if (j.m.isMatch(l)) return true;
         return false;
     }
 
@@ -260,7 +311,7 @@ const Job = struct {
         }
         var it = std.mem.splitScalar(u8, data, '\n');
         while (it.next()) |l| {
-            if (j.m.find(l, 0) != null) n += 1;
+            if (j.m.isMatch(l)) n += 1;
         }
         return n;
     }
@@ -269,35 +320,41 @@ const Job = struct {
     /// `path:N:text` for matches, `path-N-text` for context, `--` between
     /// separated groups.
     fn contentMatches(j: *Job, data: []const u8, shown: []const u8) void {
+        // Fast skip for the 99% of files with zero matches (avoids building line tables).
+        if (!j.anyMatch(data)) return;
+
         // line starts
-        var starts: std.ArrayList(usize) = .empty;
-        defer starts.deinit(j.a);
-        starts.append(j.a, 0) catch return;
-        for (data, 0..) |c, i| if (c == '\n' and i + 1 < data.len) starts.append(j.a, i + 1) catch return;
-        const n_lines = starts.items.len;
-        const hit = j.a.alloc(bool, n_lines) catch return;
-        defer j.a.free(hit);
-        @memset(hit, false);
+        j.starts_buf.clearRetainingCapacity();
+        j.starts_buf.append(std.heap.c_allocator, 0) catch return;
+        var scan: usize = 0;
+        while (std.mem.findScalarPos(u8, data, scan, '\n')) |nl| {
+            if (nl + 1 < data.len) j.starts_buf.append(std.heap.c_allocator, nl + 1) catch return;
+            scan = nl + 1;
+        }
+        const starts = j.starts_buf.items;
+        const n_lines = starts.len;
+        j.hit_buf.clearRetainingCapacity();
+        j.hit_buf.appendNTimes(std.heap.c_allocator, false, n_lines) catch return;
+        const hit = j.hit_buf.items;
         var any = false;
         if (j.multiline) {
             var pos: usize = 0;
             while (pos <= data.len) {
                 const mt = j.m.find(data, pos) orelse break;
-                const first = lineOf(starts.items, mt.start);
-                const last = lineOf(starts.items, if (mt.end > mt.start) mt.end - 1 else mt.end);
+                const first = lineOf(starts, mt.start);
+                const last = lineOf(starts, if (mt.end > mt.start) mt.end - 1 else mt.end);
                 for (first..last + 1) |li| hit[li] = true;
                 any = true;
                 j.total_matches += 1;
                 pos = if (mt.end > mt.start) mt.end else mt.end + 1;
             }
         } else {
-            for (starts.items, 0..) |s, li| {
-                if (j.m.find(lineText(data, starts.items, li), 0) != null) {
+            for (starts, 0..) |_, li| {
+                if (j.m.isMatch(lineText(data, starts, li))) {
                     hit[li] = true;
                     any = true;
                     j.total_matches += 1;
                 }
-                _ = s;
             }
         }
         if (!any) return;
@@ -305,6 +362,7 @@ const Job = struct {
         var last_shown: ?usize = null;
         var li: usize = 0;
         while (li < n_lines) : (li += 1) {
+            if (j.truncated) break;
             if (!hit[li]) continue;
             const from = li -| j.before;
             var to = li + j.after;
@@ -317,7 +375,8 @@ const Job = struct {
             const begin = if (last_shown) |ls| @max(from, ls + 1) else from;
             if (last_shown) |ls| if (begin > ls + 1) j.line("--", .{});
             for (begin..to + 1) |x| {
-                const text = clip(lineText(data, starts.items, x));
+                if (j.truncated) break;
+                const text = clip(lineText(data, starts, x));
                 if (hit[x]) j.line("{s}:{d}:{s}", .{ shown, x + 1, text }) else j.line("{s}-{d}-{s}", .{ shown, x + 1, text });
             }
             last_shown = to;
@@ -325,6 +384,16 @@ const Job = struct {
         }
     }
 };
+
+fn readUpTo(r: *Io.Reader, dst: []u8) usize {
+    var got: usize = 0;
+    while (got < dst.len) {
+        const n = r.readSliceShort(dst[got..]) catch break;
+        if (n == 0) break;
+        got += n;
+    }
+    return got;
+}
 
 fn lineOf(starts: []const usize, off: usize) usize {
     var lo: usize = 0;
@@ -357,7 +426,7 @@ pub fn grepTool(a: Allocator, e: Env, input: json.Value) tools.Output {
     var diag: regex.Diagnostic = .{};
     var re = regex.Regex.compileDiag(a, pattern, .{
         .case_insensitive = json.boolean(input, "case_insensitive"),
-        .multiline = true,
+        .multiline = multiline,
         .dot_all = multiline,
     }, &diag) catch |x| return switch (x) {
         error.OutOfMemory => oom,
@@ -378,6 +447,7 @@ pub fn grepTool(a: Allocator, e: Env, input: json.Value) tools.Output {
         .limit = @max(intArg(input, "head_limit", default_limit), 1),
     };
     defer j.m.deinit();
+    defer j.deinitScratch();
 
     var filter: Filter = .{};
     var pats: std.ArrayList([]const u8) = .empty;
@@ -393,7 +463,7 @@ pub fn grepTool(a: Allocator, e: Env, input: json.Value) tools.Output {
     if (st.kind != .directory) {
         j.searchFile(target, display(a, e.cwd, target));
     } else {
-        var w = glob.Walker.init(a, e.io, target, .{ .skip_dir_ctx = @constCast(&e), .skip_dir = skipSensitive }) catch |x|
+        var w = glob.Walker.init(std.heap.c_allocator, e.io, target, .{ .skip_dir_ctx = @constCast(&e), .skip_dir = skipSensitive }) catch |x|
             return tools.Output.errFmt(a, "cannot search {s}: {s}", .{ json.strOr(input, "path", "."), @errorName(x) });
         defer w.deinit();
         var n: usize = 0;

@@ -350,18 +350,23 @@ fn dupeList(a: Allocator, list: []const []const u8) Allocator.Error![]const []co
 }
 
 /// The unified diff a write or edit would make, for the approval prompt.
+/// Runs in a local scratch arena so up to 16+ MiB of temporary file/diff
+/// buffers are freed immediately instead of staying pinned in `p.arena`.
 fn approvalDiff(k: *Kernel, a: Allocator, s: *Scope, name: []const u8, input: json.Value) []const u8 {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
     const p = json.str(input, "path");
-    const abs = gate.canonicalPath(a, k.io, k.env, s.cwd, p) catch return "";
-    const old: ?[]const u8 = Io.Dir.cwd().readFileAlloc(k.io, abs, a, .limited(8 << 20)) catch null;
+    const abs = gate.canonicalPath(sa, k.io, k.env, s.cwd, p) catch return "";
+    const old: ?[]const u8 = Io.Dir.cwd().readFileAlloc(k.io, abs, sa, .limited(8 << 20)) catch null;
     const new: []const u8 = if (std.mem.eql(u8, name, "write"))
         json.str(input, "content")
     else blk: {
         var n: usize = 0;
-        const ed = tools.applyEdit(a, old orelse return "", json.str(input, "old_string"), json.str(input, "new_string"), json.boolean(input, "replace_all"), &n) catch return "";
+        const ed = tools.applyEdit(sa, old orelse return "", json.str(input, "old_string"), json.str(input, "new_string"), json.boolean(input, "replace_all"), &n) catch return "";
         break :blk ed.text;
     };
-    const u = diff.unified(a, old orelse "", new, .{ .path = gate.relToCwd(s.cwd, abs), .old_exists = old != null, .max_lines = 400 }) catch return "";
+    const u = diff.unified(sa, old orelse "", new, .{ .path = gate.relToCwd(s.cwd, abs), .old_exists = old != null, .max_lines = 400 }) catch return "";
     // file contents go to a terminal: no control sequences
     const out = a.dupe(u8, u.text) catch return "";
     for (out) |*c| {
@@ -579,18 +584,21 @@ fn finish(p: *Pending, k: *Kernel, r: Result) void {
     const pa = p.arena.allocator();
     const name = p.tool.name;
     var post: Post = .{ .content = r.text, .is_error = !r.ok };
+    var content_owned = false;
     if (p.ran and p.tool.envelope and r.text.len > 0 and r.text[0] == '{') {
-        if (json.parseOrNull(pa, r.text)) |v| {
-            if (json.get(v, "content")) |c| {
-                if (json.asStr(c)) |text| {
-                    post.content = text;
-                    if (json.arr(v, "images").len > 0) post.images = json.get(v, "images").?;
-                    if (json.arr(v, "attachments").len > 0) post.attachments = json.get(v, "attachments").?;
-                    if (json.get(v, "change")) |ch| post.files = recordChange(k, pa, p.dc.scope.cwd, ch);
-                    if (json.get(v, "read")) |rd| subagent.noteRead(k, p.dc.scope, json.str(rd, "path"), json.str(rd, "hash"));
-                }
-            }
-        }
+        // Parse the envelope in a local scratch arena so multi-MB base64 file
+        // snapshots aren't pinned inside `p.arena` for the rest of the tool lifecycle.
+        var env_scratch: std.heap.ArenaAllocator = .init(k.gpa);
+        defer env_scratch.deinit();
+        const ea = env_scratch.allocator();
+        if (json.parseBorrowedOrNull(ea, r.text)) |v| if (json.get(v, "content")) |c| if (json.asStr(c)) |text| {
+            post.content = pa.dupe(u8, text) catch text;
+            content_owned = true;
+            if (json.arr(v, "images").len > 0) post.images = json.clone(pa, json.get(v, "images").?) catch .null;
+            if (json.arr(v, "attachments").len > 0) post.attachments = json.clone(pa, json.get(v, "attachments").?) catch .null;
+            if (json.get(v, "change")) |ch| post.files = recordChange(k, pa, p.dc.scope.cwd, ch);
+            if (json.get(v, "read")) |rd| subagent.noteRead(k, p.dc.scope, json.str(rd, "path"), json.str(rd, "hash"));
+        };
     }
     // A sub-agent reports {"report", "footer", "child", "usage"}: the
     // report is the content; the footer stays outside the taint frame.
@@ -599,6 +607,7 @@ fn finish(p: *Pending, k: *Kernel, r: Result) void {
             post.content = json.str(v, "report");
             post.footer = json.str(v, "footer");
             post.meta = v;
+            content_owned = true;
         };
     }
     if (post.files != .null) {
@@ -608,10 +617,14 @@ fn finish(p: *Pending, k: *Kernel, r: Result) void {
             const before_hash: ?[]const u8 = if (json.get(entry, "before")) |b| json.asStr(b) else null;
             const wr = subagent.noteWrite(k, p.dc.scope, json.str(entry, "path"), before_hash, json.str(entry, "after"), pa);
             if (wr.after_hash.len > 0) entry.object.put(pa, "after", .{ .string = wr.after_hash }) catch {};
-            if (wr.note.len > 0) post.content = std.fmt.allocPrint(pa, "{s}\n{s}", .{ post.content, wr.note }) catch post.content;
+            if (wr.note.len > 0) {
+                post.content = std.fmt.allocPrint(pa, "{s}\n{s}", .{ post.content, wr.note }) catch post.content;
+                // the note was copied into `p.arena`, so the content is too
+                content_owned = true;
+            }
         }
     }
-    post.content = pa.dupe(u8, post.content) catch post.content;
+    if (!content_owned) post.content = pa.dupe(u8, post.content) catch post.content;
     p.out = post;
     if (p.ran and hooks.any(k, .after_tool)) {
         var scratch: std.heap.ArenaAllocator = .init(k.gpa);
@@ -633,14 +646,18 @@ fn finish(p: *Pending, k: *Kernel, r: Result) void {
 }
 
 /// Stores a write/edit's snapshots; returns the `files` entry list.
+/// Decodes base64 snapshots using `k.gpa` and frees them immediately after `putBlob`.
 fn recordChange(k: *Kernel, a: Allocator, cwd: []const u8, ch: json.Value) json.Value {
     var files = json.emptyArray(a);
-    const path = json.str(ch, "path");
-    if (path.len == 0 or json.boolean(ch, "too_large")) return .null;
-    const before: ?[]const u8 = if (json.get(ch, "before")) |b| (if (json.asStr(b)) |x| decodeB64(a, x) else null) else null;
-    const after = decodeB64(a, json.str(ch, "after")) orelse return .null;
+    const path_in = json.str(ch, "path");
+    if (path_in.len == 0 or json.boolean(ch, "too_large")) return .null;
+    const before: ?[]const u8 = if (json.get(ch, "before")) |b| (if (json.asStr(b)) |x| decodeB64(k.gpa, x) else null) else null;
+    defer if (before) |x| k.gpa.free(x);
+    const after = decodeB64(k.gpa, json.str(ch, "after")) orelse return .null;
+    defer k.gpa.free(after);
     const bh: ?[64]u8 = if (before) |x| (k.store.putBlob(x) catch return .null) else null;
     const ah = k.store.putBlob(after) catch return .null;
+    const path = a.dupe(u8, path_in) catch return .null;
     var entry = json.object(a, .{ .path = path, .after = a.dupe(u8, &ah) catch return .null }) catch return .null;
     // relative to the agent's directory, so a checkpoint restores elsewhere
     const rel = gate.relToCwd(cwd, path);

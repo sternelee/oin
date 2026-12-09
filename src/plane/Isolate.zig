@@ -198,6 +198,7 @@ fn initRuntime(k: *Kernel, kind: Kind, name: []const u8, mem_cap_mb: u32, plane:
     };
     inst.rt = js.c.JS_NewRuntime2(&Heap.funcs, &inst.heap) orelse return error.RuntimeFailed;
     js.c.JS_SetMaxStackSize(inst.rt, 1024 * 1024);
+    js.c.JS_SetGCThreshold(inst.rt, 512 * 1024);
     js.c.JS_SetInterruptHandler(inst.rt, interrupt, inst);
     inst.ctx = js.c.JS_NewContext(inst.rt) orelse {
         js.c.JS_FreeRuntime(inst.rt);
@@ -533,6 +534,9 @@ pub fn drainJobs(inst: *Isolate) bool {
             const err = inst.takeException(scratch.allocator());
             inst.k.notice("", "{s}: unhandled error in job: {s}", .{ inst.name, util.firstLine(err, 300) });
         }
+    }
+    if (ran and inst.heap.used > 4 * 1024 * 1024) {
+        js.c.JS_RunGC(inst.rt);
     }
     return ran;
 }

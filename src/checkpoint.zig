@@ -43,26 +43,46 @@ pub fn exportSession(k: *Kernel, a: Allocator, sid: []const u8) Error![]const u8
         w.writeByte('}') catch return error.OutOfMemory;
     }
     w.writeAll("],\"blobs\":{") catch return error.OutOfMemory;
+    var blob_scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer blob_scratch.deinit();
     var n: usize = 0;
     for (hashes.keys()) |h| {
-        const data = (try k.store.getBlob(a, h)) orelse continue;
-        const redacted = try secrets.redact(&k.secrets, a, k.io, data);
+        _ = blob_scratch.reset(.{ .retain_with_limit = 256 * 1024 });
+        const ba = blob_scratch.allocator();
+        const data = (try k.store.getBlob(ba, h)) orelse continue;
+        const redacted = try secrets.redact(&k.secrets, ba, k.io, data);
         if (!std.mem.eql(u8, redacted, data)) continue;
         if (n > 0) w.writeByte(',') catch return error.OutOfMemory;
         n += 1;
-        w.print("\n{f}:{f}", .{ json.fmtString(h), json.fmtString(try media.encodeBase64(a, data)) }) catch return error.OutOfMemory;
+        // Stream base64 in 3 KiB -> 4 KiB stack chunks (0 full-blob base64 heap alloc).
+        w.print("\n{f}:\"", .{json.fmtString(h)}) catch return error.OutOfMemory;
+        var off: usize = 0;
+        var enc_buf: [4096]u8 = undefined;
+        while (off < data.len) {
+            const take = @min(data.len - off, 3072); // multiple of 3 bytes -> no intermediate padding
+            const enc = std.base64.standard.Encoder.encode(&enc_buf, data[off..][0..take]);
+            w.writeAll(enc) catch return error.OutOfMemory;
+            off += take;
+        }
+        w.writeByte('"') catch return error.OutOfMemory;
     }
     w.writeAll("}}\n") catch return error.OutOfMemory;
+    k.store.releaseMemory();
     return out.toOwnedSlice();
 }
 
 fn writeSession(k: *Kernel, a: Allocator, w: *Io.Writer, info: Store.SessionInfo, hashes: *std.StringArrayHashMapUnmanaged(void)) Error!void {
-    const events = try k.store.allEvents(a, info.id);
+    var ev_scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer ev_scratch.deinit();
+    const events = try k.store.allEvents(ev_scratch.allocator(), info.id);
+    var per_ev: std.heap.ArenaAllocator = .init(k.gpa);
+    defer per_ev.deinit();
     for (events) |ev| {
         if (std.mem.find(u8, ev.payload, "\"files\"") == null) continue;
-        const v = json.parseOrNull(a, ev.payload) orelse continue;
+        _ = per_ev.reset(.{ .retain_with_limit = 64 * 1024 });
+        const v = json.parseBorrowedOrNull(per_ev.allocator(), ev.payload) orelse continue;
         for (json.arr(v, "files")) |f| inline for (.{ "before", "after" }) |key| {
-            if (json.get(f, key)) |hv| if (json.asStr(hv)) |h| try hashes.put(a, h, {});
+            if (json.get(f, key)) |hv| if (json.asStr(hv)) |h| try hashes.put(a, try a.dupe(u8, h), {});
         };
     }
     w.print("{{\"id\":{f},\"cwd\":{f},\"head\":{f},\"title\":{f},\"created_ns\":{d},\"parent_session\":{f},\"spawn_event\":{f},\"agent\":{f}}},\"events\":[", .{
@@ -71,8 +91,11 @@ fn writeSession(k: *Kernel, a: Allocator, w: *Io.Writer, info: Store.SessionInfo
     }) catch return error.OutOfMemory;
     for (events, 0..) |ev, i| {
         if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
-        var payload = try secrets.redact(&k.secrets, a, k.io, ev.payload);
-        if (json.parseOrNull(a, payload) == null) payload = "{}";
+        _ = per_ev.reset(.{ .retain_with_limit = 64 * 1024 });
+        const pa = per_ev.allocator();
+        var payload = try secrets.redact(&k.secrets, pa, k.io, ev.payload);
+        // Only re-validate JSON when redaction actually modified the payload.
+        if (payload.ptr != ev.payload.ptr and json.parseBorrowedOrNull(pa, payload) == null) payload = "{}";
         w.print("\n{{\"id\":{f},\"parent_id\":{f},\"ts_ns\":{d},\"kind\":{f},\"plugin_id\":{f},\"tokens_in\":{d},\"tokens_out\":{d},\"tainted\":{},\"payload\":{s}}}", .{
             json.fmtString(ev.id), json.fmtString(ev.parent_id), ev.ts_ns,   json.fmtString(ev.kind), json.fmtString(ev.plugin_id),
             ev.tokens_in,          ev.tokens_out,                ev.tainted, payload,
@@ -84,45 +107,61 @@ fn writeSession(k: *Kernel, a: Allocator, w: *Io.Writer, info: Store.SessionInfo
 /// Imports a checkpoint; returns the session id. The session keeps its id
 /// so that exporting again from the new host round-trips.
 pub fn importSession(k: *Kernel, a: Allocator, data: []const u8, cwd_override: []const u8) Error![]const u8 {
-    const v = json.parseOrNull(a, data) orelse return error.NotACheckpoint;
+    var parse_arena: std.heap.ArenaAllocator = .init(k.gpa);
+    defer parse_arena.deinit();
+    const pa = parse_arena.allocator();
+    const v = json.parseBorrowedOrNull(pa, data) orelse return error.NotACheckpoint;
     if (!std.mem.eql(u8, json.str(v, "format"), format)) return error.NotACheckpoint;
     const s = json.get(v, "session") orelse return error.NoSessionId;
-    const sid = json.str(s, "id");
-    if (sid.len == 0) return error.NoSessionId;
-    if (try k.store.getSession(a, sid)) |existing| {
-        if (std.mem.eql(u8, existing.id, sid)) return error.SessionExists;
+    const sid_in = json.str(s, "id");
+    if (sid_in.len == 0) return error.NoSessionId;
+    if (try k.store.getSessionHead(pa, sid_in)) |existing| {
+        if (std.mem.eql(u8, existing.id, sid_in)) return error.SessionExists;
     }
+    const sid = try a.dupe(u8, sid_in);
     const cwd = if (cwd_override.len > 0) cwd_override else json.str(s, "cwd");
+
+    // Batch all blob + session + event writes into a single SQLite transaction.
+    try k.store.db.exec("BEGIN IMMEDIATE");
+    errdefer k.store.db.exec("ROLLBACK") catch {};
+
+    var item_scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer item_scratch.deinit();
+
     // version 3: file snapshots; content-addressed, so verified on the way in
     if (json.get(v, "blobs")) |blobs| if (blobs == .object) {
         var it = blobs.object.iterator();
         while (it.next()) |e| {
+            _ = item_scratch.reset(.{ .retain_with_limit = 256 * 1024 });
             const b64 = json.asStr(e.value_ptr.*) orelse continue;
             const d = std.base64.standard.Decoder;
             const len = d.calcSizeForSlice(b64) catch continue;
-            const raw = try a.alloc(u8, len);
+            const raw = try item_scratch.allocator().alloc(u8, len);
             d.decode(raw, b64) catch continue;
             if (!std.mem.eql(u8, &Store.hashOf(raw), e.key_ptr.*)) continue;
             _ = try k.store.putBlob(raw);
         }
     };
     // version 1 kept events beside the session; version 2 and 3 inside it
-    try importOne(k, a, s, json.get(v, "events") orelse json.get(s, "events") orelse .null, cwd, "");
+    try importOne(k, &item_scratch, s, json.get(v, "events") orelse json.get(s, "events") orelse .null, cwd, "");
     for (json.arr(v, "children")) |c| {
         const cs = json.get(c, "session") orelse continue;
-        if (try k.store.getSession(a, json.str(cs, "id"))) |existing| {
+        if (try k.store.getSessionHead(pa, json.str(cs, "id"))) |existing| {
             if (std.mem.eql(u8, existing.id, json.str(cs, "id"))) continue;
         }
         // a sub-agent's worktree does not exist here: it runs in the session's cwd
         const ccwd = if (cwd_override.len > 0) cwd_override else json.str(cs, "cwd");
-        try importOne(k, a, cs, json.get(c, "events") orelse json.get(cs, "events") orelse .null, ccwd, json.str(cs, "parent_session"));
+        try importOne(k, &item_scratch, cs, json.get(c, "events") orelse json.get(cs, "events") orelse .null, ccwd, json.str(cs, "parent_session"));
     }
+    try k.store.db.exec("COMMIT");
+    k.store.releaseMemory();
     return sid;
 }
 
-fn importOne(k: *Kernel, a: Allocator, s: json.Value, events: json.Value, cwd: []const u8, parent: []const u8) Error!void {
+fn importOne(k: *Kernel, scratch: *std.heap.ArenaAllocator, s: json.Value, events: json.Value, cwd: []const u8, parent: []const u8) Error!void {
     const sid = json.str(s, "id");
-    _ = try k.store.createSession(a, cwd, .{
+    _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+    _ = try k.store.createSession(scratch.allocator(), cwd, .{
         .id = sid,
         .parent_session = parent,
         .spawn_event = json.str(s, "spawn_event"),
@@ -132,6 +171,7 @@ fn importOne(k: *Kernel, a: Allocator, s: json.Value, events: json.Value, cwd: [
         .head = json.str(s, "head"),
     });
     for (json.items(events)) |e| {
+        _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         try k.store.insertRaw(.{
             .id = json.str(e, "id"),
             .parent_id = json.str(e, "parent_id"),
@@ -142,7 +182,7 @@ fn importOne(k: *Kernel, a: Allocator, s: json.Value, events: json.Value, cwd: [
             .tokens_in = json.int(e, "tokens_in"),
             .tokens_out = json.int(e, "tokens_out"),
             .tainted = json.boolean(e, "tainted"),
-            .payload = try json.stringify(a, json.get(e, "payload") orelse .null),
+            .payload = try json.stringify(scratch.allocator(), json.get(e, "payload") orelse .null),
         });
     }
 }

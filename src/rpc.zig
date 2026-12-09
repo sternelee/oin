@@ -114,6 +114,9 @@ const Rpc = struct {
     io: Io,
     gpa: Allocator,
     out_mu: Io.Mutex = .init,
+    /// Reusable output formatting buffer (guarded by `out_mu`) for 0-alloc streaming updates.
+    out_buf: Io.Writer.Allocating = undefined,
+    out_buf_ready: bool = false,
     in_mu: Io.Mutex = .init,
     /// Lines from stdin for the main thread (gpa).
     inbox: std.ArrayList([]u8) = .empty,
@@ -160,6 +163,7 @@ const Rpc = struct {
 
     fn deinit(r: *Rpc) void {
         const gpa = r.gpa;
+        if (r.out_buf_ready) r.out_buf.deinit();
         for (r.inbox.items) |l| gpa.free(l);
         r.inbox.deinit(gpa);
         var it = r.sessions.valueIterator();
@@ -208,10 +212,11 @@ pub fn serve(k: *Kernel) u8 {
     };
     defer reader.cancel(k.io);
 
+    var batch: std.ArrayList([]u8) = .empty;
+    defer batch.deinit(k.gpa);
     while (true) {
         r.in_mu.lockUncancelable(r.io);
-        var batch = r.inbox;
-        r.inbox = .empty;
+        std.mem.swap(std.ArrayList([]u8), &batch, &r.inbox);
         const eof = r.eof;
         r.in_mu.unlock(r.io);
         for (batch.items) |line| {
@@ -220,14 +225,14 @@ pub fn serve(k: *Kernel) u8 {
             handle(&r, arena.allocator(), line);
             k.gpa.free(line);
         }
-        batch.deinit(k.gpa);
+        batch.clearRetainingCapacity();
         if (eof) {
             // the connection ended: stop its work
             k.requestCancel();
             agent.waitIdleAll(k, 5000);
             return 0;
         }
-        k.pumpFor(50);
+        k.pumpSmart(50);
     }
 }
 
@@ -239,7 +244,12 @@ fn readLoop(r: *Rpc) void {
     var line: Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
     while (true) {
-        line.clearRetainingCapacity();
+        if (line.writer.buffer.len > 256 * 1024) {
+            line.deinit();
+            line = .init(gpa);
+        } else {
+            line.clearRetainingCapacity();
+        }
         const at_end = blk: {
             _ = fr.interface.streamDelimiter(&line.writer, '\n') catch break :blk true;
             fr.interface.toss(1);
@@ -272,12 +282,23 @@ fn write(r: *Rpc, msg: []const u8) void {
     w.interface.writeVecAll(&parts) catch {};
 }
 
-/// Formats one message and writes it as a line.
+/// Formats one message and writes it as a line, reusing `r.out_buf` to avoid
+/// per-token heap allocations during streaming.
 fn send(r: *Rpc, comptime fmt: []const u8, args: anytype) void {
-    var aw: Io.Writer.Allocating = .init(r.gpa);
-    defer aw.deinit();
-    aw.writer.print(fmt, args) catch return;
-    write(r, aw.written());
+    r.out_mu.lockUncancelable(r.io);
+    defer r.out_mu.unlock(r.io);
+    if (!r.out_buf_ready) {
+        r.out_buf = .init(r.gpa);
+        r.out_buf_ready = true;
+    } else if (r.out_buf.writer.buffer.len > 256 * 1024) {
+        r.out_buf.deinit();
+        r.out_buf = .init(r.gpa);
+    } else {
+        r.out_buf.clearRetainingCapacity();
+    }
+    r.out_buf.writer.print(fmt ++ "\n", args) catch return;
+    var w = Io.File.stdout().writerStreaming(r.io, &.{});
+    w.interface.writeAll(r.out_buf.written()) catch {};
 }
 
 const Request = struct {
@@ -422,7 +443,7 @@ fn handleMethod(r: *Rpc, a: Allocator, q: Request, method: Method, params: json.
                 n += 1;
                 var ts: [32]u8 = undefined;
                 try b.print(a, "{{\"sessionId\":{f},\"cwd\":{f},\"title\":{f},\"updatedAt\":\"{s}\"}}", .{
-                    json.fmtString(s.id), json.fmtString(s.cwd), json.fmtString(s.title), rfc3339(&ts, lastActivity(k, a, s)),
+                    json.fmtString(s.id), json.fmtString(s.cwd), json.fmtString(s.title), rfc3339(&ts, lastActivity(k, s)),
                 });
             }
             try b.appendSlice(a, "]}");
@@ -972,18 +993,25 @@ fn sendUsage(r: *Rpc, a: Allocator, sid: []const u8, model: catalog.Model) void 
 }
 
 /// Cumulative cost of a session and all of its sub-agents (ACP: a
-/// parent's cost includes its descendants).
-fn sessionCost(k: *Kernel, a: Allocator, sid: []const u8) f64 {
+/// parent's cost includes its descendants). Uses a single SQL query and
+/// parses only assistant/compaction payloads in a resettable scratch arena.
+fn sessionCost(k: *Kernel, _: Allocator, sid: []const u8) f64 {
+    var st = k.store.db.prepare(
+        \\WITH RECURSIVE tree(id) AS (
+        \\  SELECT ?
+        \\  UNION ALL
+        \\  SELECT s.id FROM sessions s JOIN tree t ON s.parent_session = t.id
+        \\) SELECT e.payload FROM events e JOIN tree t ON e.session_id = t.id
+        \\  WHERE e.kind IN ('assistant', 'compaction')
+    , .{sid}) catch return 0;
+    defer st.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
     var total: f64 = 0;
-    var ids: std.ArrayList([]const u8) = .empty;
-    ids.append(a, sid) catch return 0;
-    for (k.store.descendants(a, sid) catch &.{}) |d| ids.append(a, d.id) catch {};
-    for (ids.items) |id| {
-        for (k.store.allEvents(a, id) catch &.{}) |ev| {
-            if (!std.mem.eql(u8, ev.kind, "assistant") and !std.mem.eql(u8, ev.kind, "compaction")) continue;
-            const v = json.parseOrNull(a, ev.payload) orelse continue;
-            total += json.float(json.get(v, "usage") orelse .null, "cost_usd");
-        }
+    while (st.step() catch false) {
+        _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const v = json.parseOrNull(scratch.allocator(), st.blob(0)) orelse continue;
+        total += json.float(json.get(v, "usage") orelse .null, "cost_usd");
     }
     return total;
 }
@@ -1030,9 +1058,6 @@ fn configOptionsV2(r: *Rpc, a: Allocator, s: *Sess) Allocator.Error![]const u8 {
 /// Kernel updates become session/update notifications. Sub-agents are
 /// announced on their parent first.
 fn sink(r: *Rpc, u: Kernel.Update) void {
-    var arena: std.heap.ArenaAllocator = .init(r.gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
     const sid = u.session_id;
     if (sid.len == 0) {
         if (u.kind == .notice or u.kind == .@"error") std.debug.print("oi: {s}\n", .{u.text});
@@ -1041,9 +1066,20 @@ fn sink(r: *Rpc, u: Kernel.Update) void {
     // only sessions active here, and their sub-agents (for clients that
     // know sub-agent sessions)
     if (!r.sessions.contains(sid) and !(r.subagents and u.root_session_id.len > 0 and r.sessions.contains(u.root_session_id))) return;
+    // Hot streaming path: 0 heap allocations (no arena created).
+    if (u.kind == .text) {
+        update(r, sid, "{{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":{f},\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{ json.fmtString(u.message_id), json.fmtString(u.text) });
+        return;
+    }
+    if (u.kind == .thinking) {
+        update(r, sid, "{{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":{f},\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{ json.fmtString(u.message_id), json.fmtString(u.text) });
+        return;
+    }
+    var arena: std.heap.ArenaAllocator = .init(r.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
     switch (u.kind) {
-        .text => update(r, sid, "{{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":{f},\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{ json.fmtString(u.message_id), json.fmtString(u.text) }),
-        .thinking => update(r, sid, "{{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":{f},\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{ json.fmtString(u.message_id), json.fmtString(u.text) }),
+        .text, .thinking => unreachable,
         .tool_call => {
             if (u.tool_id.len == 0) return; // inner Codemode/plugin calls are not tool calls of the session
             const title = std.fmt.allocPrint(a, "{s} {s}", .{ u.tool_name, util.firstLine(u.text, 120) }) catch u.tool_name;
@@ -1439,10 +1475,9 @@ pub fn toolKind(name: []const u8) []const u8 {
 }
 
 /// The time of a session's latest event (ns), or its creation.
-fn lastActivity(k: *Kernel, a: Allocator, s: Store.SessionInfo) i64 {
+fn lastActivity(k: *Kernel, s: Store.SessionInfo) i64 {
     if (s.head.len == 0) return s.created_ns;
-    const ev = (k.store.getEvent(a, s.head) catch null) orelse return s.created_ns;
-    return ev.ts_ns;
+    return (k.store.eventTimestamp(s.head) catch null) orelse s.created_ns;
 }
 
 /// RFC 3339 UTC timestamp.

@@ -342,6 +342,18 @@ pub fn providerStatus(a: Allocator, env: *const std.process.Environ.Map, p: *con
     return .{};
 }
 
+/// Non-allocating check of whether a provider currently has credentials.
+pub fn isProviderConnected(env: *const std.process.Environ.Map, p: *const oi.catalog.Provider, keyed: []const []const u8) bool {
+    if (oi.subscription.Kind.of(p.id)) |kind| return contains(keyed, kind.item());
+    if (p.api_key.env.len > 0) return util.getenv(env, p.api_key.env).len > 0;
+    if (p.api_key.keychain.len > 0 and contains(keyed, p.api_key.keychain)) return true;
+    if (std.mem.eql(u8, p.id, "anthropic") and util.getenv(env, "ANTHROPIC_AUTH_TOKEN").len > 0) return true;
+    for (p.env) |e| if (util.getenv(env, e).len > 0) return true;
+    if (contains(keyed, p.id)) return true;
+    const opencode = std.mem.eql(u8, p.id, "opencode");
+    return !opencode and oi.llm.isLocalUrl(p.base_url);
+}
+
 /// First-party providers and the main gateways first, then everything else.
 pub fn providerRank(pid: []const u8) u8 {
     const ranks = [_]struct { []const u8, u8 }{
@@ -364,14 +376,24 @@ pub const ModelRow = struct {
 /// the current one) are listed.
 pub fn modelRows(k: *Kernel, a: Allocator, query: []const u8, all: bool, keyed: []const []const u8) Allocator.Error![]ModelRow {
     var rows: std.ArrayList(ModelRow) = .empty;
+    var ref_buf: [256]u8 = undefined;
     for (k.catalog.providers.values()) |p| {
-        const has_cred = providerStatus(a, k.env, p, keyed).connected;
+        const has_cred = isProviderConnected(k.env, p, keyed);
+        if (query.len == 0 and !all and !has_cred and !std.mem.eql(u8, p.id, k.model.provider)) continue;
         for (p.models.values()) |m| {
-            const ref = try std.fmt.allocPrint(a, "{s}/{s}", .{ p.id, m.id });
-            if (query.len > 0) {
-                if (std.ascii.findIgnoreCase(ref, query) == null and std.ascii.findIgnoreCase(m.name, query) == null) continue;
-            } else if (!all and !has_cred and !std.mem.eql(u8, p.id, k.model.provider)) continue;
             if (m.api == .unsupported) continue;
+            if (query.len > 0) {
+                const ref_tmp = std.fmt.bufPrint(&ref_buf, "{s}/{s}", .{ p.id, m.id }) catch null;
+                if (ref_tmp) |rt| {
+                    if (std.ascii.findIgnoreCase(rt, query) == null and std.ascii.findIgnoreCase(m.name, query) == null) continue;
+                } else {
+                    const tmp = try std.fmt.allocPrint(a, "{s}/{s}", .{ p.id, m.id });
+                    if (std.ascii.findIgnoreCase(tmp, query) == null and std.ascii.findIgnoreCase(m.name, query) == null) continue;
+                    try rows.append(a, .{ .ref = tmp, .m = m, .cred = has_cred });
+                    continue;
+                }
+            }
+            const ref = try std.fmt.allocPrint(a, "{s}/{s}", .{ p.id, m.id });
             try rows.append(a, .{ .ref = ref, .m = m, .cred = has_cred });
         }
     }
@@ -408,6 +430,8 @@ pub fn models(c: Ctx) !u8 {
             all = true;
         } else query = try std.ascii.allocLowerString(c.arena, a);
     }
+    // load cached catalog from disk before deciding whether a network refresh is needed
+    if (!refresh) k.ensureCatalogLoaded();
     // no cache yet: the full list is what `oi models` is for
     if (refresh or !k.catalog.loaded) {
         if (oi.catalog.refresh(k)) |_| {

@@ -264,10 +264,11 @@ pub fn run(k: *Kernel, opts: Options) u8 {
 
     // Main thread: execute kernel commands in order, and pump the kernel
     // in between so turns on any number of sessions advance together.
+    var batch: std.ArrayList(*Cmd) = .empty;
+    defer batch.deinit(gpa);
     while (true) {
         srv.cmd_mu.lockUncancelable(io);
-        var batch = srv.cmds;
-        srv.cmds = .empty;
+        std.mem.swap(std.ArrayList(*Cmd), &batch, &srv.cmds);
         srv.cmd_mu.unlock(io);
         for (batch.items) |cmd| {
             var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -280,8 +281,8 @@ pub fn run(k: *Kernel, opts: Options) u8 {
             // a waited-for prompt answers when its turn ends
             if (!deferred) cmd.done.set(io);
         }
-        batch.deinit(gpa);
-        k.pumpFor(50);
+        batch.clearRetainingCapacity();
+        k.pumpSmart(50);
     }
 }
 
@@ -654,8 +655,8 @@ fn connection(srv: *Server, stream: net.Stream) void {
     defer arena.deinit();
     const a = arena.allocator();
 
-    var in_buf: [64 * 1024]u8 = undefined;
-    var out_buf: [16 * 1024]u8 = undefined;
+    var in_buf: [16 * 1024]u8 = undefined;
+    var out_buf: [8 * 1024]u8 = undefined;
     var sr = stream.reader(io, &in_buf);
     var sw = stream.writer(io, &out_buf);
     var hs = http.Server.init(&sr.interface, &sw.interface);
@@ -985,10 +986,10 @@ fn command(srv: *Server, request: *http.Server.Request, cmd_in: Cmd, ok_status: 
 
 const ReadRoute = fn (srv: *Server, s: *Store, a: Allocator, request: *http.Server.Request, sid: []const u8) anyerror!void;
 
-/// Runs a read-only route on its own SQLite connection.
+/// Runs a read-only route on its own lightweight read-only SQLite connection.
 fn withStore(srv: *Server, a: Allocator, request: *http.Server.Request, sid: []const u8, comptime f: ReadRoute) void {
     var msg: [256]u8 = @splat(0);
-    var s = Store.open(srv.io, srv.k.cfg.db_path, &msg) catch {
+    var s = Store.openReadOnly(srv.io, srv.k.cfg.db_path, &msg) catch {
         const body = std.fmt.allocPrint(a, "{{\"error\":{f}}}", .{json.fmtString(std.mem.sliceTo(&msg, 0))}) catch return;
         return respondJson(request, 500, body);
     };
@@ -1232,14 +1233,28 @@ const Subscriber = struct {
     /// Session id prefix ("" = every session).
     filter: []const u8,
 
+    const max_queued_events = 1024;
+
     fn sink(sub: *Subscriber, u: Kernel.Update) void {
         // a session filter also matches its sub-agents' sessions
         if (sub.filter.len > 0 and u.session_id.len > 0 and !std.mem.startsWith(u8, u.session_id, sub.filter) and
             !(u.root_session_id.len > 0 and std.mem.startsWith(u8, u.root_session_id, sub.filter))) return;
-        const data = updateJson(sub.gpa, u) catch return;
-        defer sub.gpa.free(data);
-        const msg = std.fmt.allocPrint(sub.gpa, "event: {s}\ndata: {s}\n\n", .{ u.kind.name(), data }) catch return;
+        // Format the full SSE frame in a single allocation (avoids double-allocating per token).
+        const msg = std.fmt.allocPrint(
+            sub.gpa,
+            "event: {s}\ndata: {{\"session_id\":{f},\"text\":{f},\"tool_id\":{f},\"tool_name\":{f},\"is_error\":{},\"parent_session_id\":{f},\"parent_tool_id\":{f},\"root_session_id\":{f},\"agent\":{f},\"depth\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d},\"raw\":{f}}}\n\n",
+            .{
+                u.kind.name(),
+                json.fmtString(u.session_id),        json.fmtString(u.text),           json.fmtString(u.tool_id),         json.fmtString(u.tool_name), u.is_error,
+                json.fmtString(u.parent_session_id), json.fmtString(u.parent_tool_id), json.fmtString(u.root_session_id), json.fmtString(u.agent),     u.depth,
+                u.tokens_in,                         u.tokens_out,                     u.cost_usd,                        json.fmtString(u.raw),
+            },
+        ) catch return;
         sub.mu.lockUncancelable(sub.io);
+        if (sub.queue.items.len >= max_queued_events) {
+            // Drop oldest event to keep slow/stalled SSE clients bounded in RAM.
+            sub.gpa.free(sub.queue.orderedRemove(0));
+        }
         sub.queue.append(sub.gpa, msg) catch sub.gpa.free(msg);
         sub.mu.unlock(sub.io);
         sub.cond.signal(sub.io);
@@ -1277,11 +1292,14 @@ fn events(srv: *Server, request: *http.Server.Request, filter: []const u8) void 
     }
     var batch: std.ArrayList([]u8) = .empty;
     defer batch.deinit(srv.gpa);
+    const keepalive_ms: i64 = 15 * std.time.ms_per_s;
     var last = util.monoMs(io);
     while (true) {
         sub.mu.lockUncancelable(io);
         if (sub.queue.items.len == 0) {
-            sub.cond.waitTimeout(io, &sub.mu, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch |e| switch (e) {
+            const elapsed = util.monoMs(io) - last;
+            const wait_ms = @max(keepalive_ms - elapsed, 100);
+            sub.cond.waitTimeout(io, &sub.mu, .{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } }) catch |e| switch (e) {
                 error.Canceled => {
                     sub.mu.unlock(io);
                     return;
@@ -1304,7 +1322,7 @@ fn events(srv: *Server, request: *http.Server.Request, filter: []const u8) void 
         if (n > 0) {
             bw.flush() catch return;
             last = util.monoMs(io);
-        } else if (util.monoMs(io) - last > 15 * std.time.ms_per_s) {
+        } else if (util.monoMs(io) - last >= keepalive_ms) {
             bw.writer.writeAll(": keepalive\n\n") catch return;
             bw.flush() catch return;
             last = util.monoMs(io);
@@ -1377,7 +1395,7 @@ test isLoopbackHost {
 pub const openapi_spec =
     \\{
     \\  "openapi": "3.1.0",
-    \\  "info": {"title": "oi agent harness", "version": "0.1.19", "description": "Local daemon driving the oi session engine. With a token (--token, OI_SERVE_TOKEN, or --host), all routes except /health require Authorization: Bearer <token>; GET /health says whether one is needed. Requests from other websites (Origin) are refused."},
+    \\  "info": {"title": "oi agent harness", "version": "0.1.22", "description": "Local daemon driving the oi session engine. With a token (--token, OI_SERVE_TOKEN, or --host), all routes except /health require Authorization: Bearer <token>; GET /health says whether one is needed. Requests from other websites (Origin) are refused."},
     \\  "servers": [{"url": "http://127.0.0.1:4096"}],
     \\  "components": {
     \\    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},

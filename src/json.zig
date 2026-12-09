@@ -17,6 +17,16 @@ pub fn parse(arena: Allocator, text: []const u8) !Value {
     return std.json.parseFromSliceLeaky(Value, arena, text, .{ .allocate = .alloc_always });
 }
 
+/// Zero-copy parse: unescaped string values and keys borrow directly from
+/// `text`, which must outlive the returned Value (e.g. both live in the same arena).
+pub fn parseBorrowed(arena: Allocator, text: []const u8) !Value {
+    return std.json.parseFromSliceLeaky(Value, arena, text, .{ .allocate = .alloc_if_needed });
+}
+
+pub fn parseBorrowedOrNull(arena: Allocator, text: []const u8) ?Value {
+    return parseBorrowed(arena, text) catch null;
+}
+
 /// Like `parse`, but an unparsable document is `null`.
 pub fn parseOrNull(arena: Allocator, text: []const u8) ?Value {
     return parse(arena, text) catch null;
@@ -262,7 +272,7 @@ fn writeIndented(w: *std.Io.Writer, v: Value, opts: WriteOptions, depth: usize) 
         .object => |o| {
             if (o.count() == 0) return w.writeAll("{}");
             try w.writeByte('{');
-            var order_buf: [64]usize = undefined;
+            var order_buf: [256]usize = undefined;
             var heap_order: ?[]usize = null;
             defer if (heap_order) |h| std.heap.page_allocator.free(h);
             const order: []usize = if (o.count() <= order_buf.len) order_buf[0..o.count()] else blk: {
@@ -309,6 +319,18 @@ pub fn writeString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
     var i: usize = 0;
     while (i < s.len) {
+        // Fast-path contiguous safe printable ASCII runs (100% of base64 & most keys/text).
+        const run_start = i;
+        while (i < s.len) {
+            const ch = s[i];
+            if (ch >= 0x20 and ch <= 0x7e and ch != '"' and ch != '\\') {
+                i += 1;
+            } else break;
+        }
+        if (i > run_start) {
+            try w.writeAll(s[run_start..i]);
+            if (i >= s.len) break;
+        }
         const c = s[i];
         switch (c) {
             '"' => try w.writeAll("\\\""),
@@ -317,7 +339,6 @@ pub fn writeString(w: *std.Io.Writer, s: []const u8) !void {
             '\r' => try w.writeAll("\\r"),
             '\t' => try w.writeAll("\\t"),
             0...8, 11, 12, 14...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{c}),
-            0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try w.writeByte(c),
             else => {
                 const n = std.unicode.utf8ByteSequenceLength(c) catch {
                     try w.writeAll("\u{FFFD}");
@@ -346,6 +367,54 @@ pub fn writeString(w: *std.Io.Writer, s: []const u8) !void {
         i += 1;
     }
     try w.writeByte('"');
+}
+
+/// Zero-allocation byte length of `stringify(v)`.
+pub fn encodedLen(v: Value) usize {
+    var discard_buf: [256]u8 = undefined;
+    var disc: std.Io.Writer.Discarding = .init(&discard_buf);
+    write(&disc.writer, v, .{ .sort_keys = false }) catch {};
+    return @intCast(disc.fullCount());
+}
+
+/// Zero-allocation Wyhash of canonical (sorted-key) `stringify(v)`.
+pub fn hashValue(v: Value, seed: u64) u64 {
+    const HashWriter = struct {
+        hasher: std.hash.Wyhash,
+        writer: std.Io.Writer,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            if (w.end > 0) {
+                self.hasher.update(w.buffer[0..w.end]);
+                w.end = 0;
+            }
+            var n: usize = 0;
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |chunk| {
+                    self.hasher.update(chunk);
+                    n += chunk.len;
+                }
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    self.hasher.update(last);
+                    n += last.len;
+                }
+            }
+            return n;
+        }
+    };
+    var buf: [512]u8 = undefined;
+    var hw: HashWriter = .{
+        .hasher = std.hash.Wyhash.init(seed),
+        .writer = .{
+            .vtable = &.{ .drain = HashWriter.drain },
+            .buffer = &buf,
+        },
+    };
+    write(&hw.writer, v, .{}) catch {};
+    if (hw.writer.end > 0) hw.hasher.update(hw.writer.buffer[0..hw.writer.end]);
+    return hw.hasher.final();
 }
 
 /// Serializes a `Value` (sorted keys).

@@ -105,6 +105,11 @@ note: []const u8 = "",
 failures: std.AutoHashMapUnmanaged(u64, u8) = .empty,
 /// Why the turn ends after its wrap-up step.
 wrap_reason: []const u8 = "max_steps",
+/// Monotonic start time of the turn, for elapsed-time signals.
+started_ms: i64 = 0,
+/// One-shot resource warnings already sent to the model this turn.
+warned_steps: bool = false,
+warned_budget: bool = false,
 /// Calls are being started: a call that settles meanwhile only marks its
 /// slot (the starting loop picks up what it unblocked).
 dispatching: bool = false,
@@ -144,6 +149,7 @@ pub fn start(k: *Kernel, scope: *Scope, opts: Options) Error!*Turn {
         .k = k,
         .scope = scope,
         .max_steps = if (scope.max_steps > 0) scope.max_steps else k.cfg.max_steps,
+        .started_ms = util.monoMs(k.io),
         .step_arena = .init(k.gpa),
         .keep = .init(k.gpa),
         .on_done = opts.on_done,
@@ -228,8 +234,12 @@ fn sessionStart(t: *Turn) void {
     var scratch: std.heap.ArenaAllocator = .init(k.gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const path = k.store.headPath(a, s.sid) catch &.{};
-    const resumed = path.len > @as(usize, if (t.user_event_id.len > 0) 1 else 0);
+    const resumed = if (t.user_event_id.len > 0)
+        (k.store.headHasParent(s.sid) catch false)
+    else blk: {
+        const info = (k.store.getSessionHead(a, s.sid) catch null) orelse break :blk false;
+        break :blk info.head.len > 0;
+    };
     const payload = json.object(a, .{ .event = "session_start", .session_id = s.sid, .source = if (resumed) "resume" else "startup", .cwd = s.cwd }) catch json.emptyObject();
     hooks.run(k, s, .session_start, payload, "", .init(t, sessionStarted));
 }
@@ -327,13 +337,45 @@ fn beginStep(t: *Turn) void {
         defer scratch.deinit();
         _ = k.store.append(scratch.allocator(), s.sid, "steer", "{\"text\":\"Step budget reached. Do not call any more tools. Write your final report now: what you found, what you changed, and what is unfinished.\"}", .{}) catch {};
     }
-    _ = t.step_arena.reset(.retain_capacity);
+    if (!t.wrap_up and t.step > 0) {
+        if (!t.warned_steps and t.max_steps >= 2) {
+            const remaining = t.max_steps - t.step;
+            if (remaining <= stepWarnThreshold(t.max_steps)) {
+                t.warned_steps = true;
+                var dbuf: [32]u8 = undefined;
+                const elapsed = util.humanDuration(&dbuf, util.monoMs(k.io) - t.started_ms);
+                var nbuf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&nbuf, "Step {d} of {d} ({d} remaining including this step, {s} elapsed). Plan to finish and verify your work before the step limit.", .{ t.step + 1, t.max_steps, remaining, elapsed })) |msg| {
+                    t.addNote(msg);
+                } else |_| {}
+            }
+        }
+        if (!t.warned_budget and k.cfg.budget_usd > 0) {
+            const cost = rootCost(s);
+            if (cost >= k.cfg.budget_usd * 0.8) {
+                t.warned_budget = true;
+                var dbuf: [32]u8 = undefined;
+                const elapsed = util.humanDuration(&dbuf, util.monoMs(k.io) - t.started_ms);
+                var nbuf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&nbuf, "Cost budget: ${d:.2} of ${d:.2} used ({s} elapsed). Wrap up and verify your work before the limit is reached.", .{ cost, k.cfg.budget_usd, elapsed })) |msg| {
+                    t.addNote(msg);
+                } else |_| {}
+            }
+        }
+    }
+    _ = t.step_arena.reset(.{ .retain_with_limit = 1 << 20 });
     t.res = .{};
     const a = t.step_arena.allocator();
     t.path = k.store.headPath(a, s.sid) catch return t.finish("error", "session vanished");
     t.estimate = agent.estimateInput(k, a, s, t.path);
     if (agent.needsCompaction(k, a, s, t.path, t.estimate)) return t.startCompaction(.cached);
     t.startModel();
+}
+
+/// Steps remaining (including the current step) at which the model gets a
+/// one-shot wrap-up warning (~20% of max_steps, capped at 10).
+pub fn stepWarnThreshold(max_steps: u32) u32 {
+    return @min(@max(@as(u32, 1), max_steps / 5), 10);
 }
 
 /// Cost so far of the agent tree this scope belongs to: every running turn
@@ -365,7 +407,7 @@ fn startCompaction(t: *Turn, mode: agent.CompactMode) void {
     // summary would not fit the window, or the provider just refused the
     // history as too long, summarize a condensed transcript instead.
     var m = mode;
-    if (m == .cached and !context.fits(s.model, t.estimate + 2000, context.summary_max_tokens)) m = .condensed;
+    if (m == .cached and !context.fits(s.model, t.estimate + 2000, llm.outputLimit(k, s.model, context.summary_max_tokens))) m = .condensed;
     t.compact_mode = m;
     // after a rejection, stay well below the size the provider refused
     const cap = @divTrunc(t.rejected_tokens, 2);
@@ -408,12 +450,15 @@ fn compacted(t: *Turn, k: *Kernel, _: Kernel.Result) void {
         return t.startModel();
     };
     const replaced = t.estimate;
-    t.path = k.store.headPath(a, s.sid) catch t.path;
     if (t.compact_only != null) {
         k.noticeFor(s, "compacted (about {d} input tokens summarized)", .{replaced});
         return t.finish("compacted", "");
     }
-    t.estimate = agent.estimateInput(k, a, s, t.path);
+    // Reclaim compaction request/response/summary buffers before building the next model step.
+    _ = t.step_arena.reset(.{ .retain_with_limit = 1 << 20 });
+    const a2 = t.step_arena.allocator();
+    t.path = k.store.headPath(a2, s.sid) catch return t.finish("error", "session vanished");
+    t.estimate = agent.estimateInput(k, a2, s, t.path);
     t.res = .{};
     t.startModel();
 }
@@ -739,12 +784,11 @@ fn waitsOn(t: *Turn, i: usize) bool {
 
 /// How many times in a row the call `name(input)` has now failed this
 /// turn (0 when it succeeded, which clears its count).
-fn countFailure(t: *Turn, a: Allocator, name: []const u8, input: json.Value, failed: bool) u8 {
+fn countFailure(t: *Turn, _: Allocator, name: []const u8, input: json.Value, failed: bool) u8 {
     var h = std.hash.Wyhash.init(0);
     h.update(name);
     h.update("\x00");
-    h.update(json.stringify(a, input) catch "");
-    const key = h.final();
+    const key = json.hashValue(input, h.final());
     if (!failed) {
         _ = t.failures.remove(key);
         return 0;
@@ -903,4 +947,13 @@ test lowerEffort {
     try std.testing.expectEqualStrings("low", lowerEffort("medium").?);
     try std.testing.expectEqual(@as(?[]const u8, null), lowerEffort("low"));
     try std.testing.expectEqual(@as(?[]const u8, null), lowerEffort("bogus"));
+}
+
+test stepWarnThreshold {
+    try std.testing.expectEqual(@as(u32, 10), stepWarnThreshold(200));
+    try std.testing.expectEqual(@as(u32, 10), stepWarnThreshold(50));
+    try std.testing.expectEqual(@as(u32, 8), stepWarnThreshold(40));
+    try std.testing.expectEqual(@as(u32, 2), stepWarnThreshold(10));
+    try std.testing.expectEqual(@as(u32, 1), stepWarnThreshold(5));
+    try std.testing.expectEqual(@as(u32, 1), stepWarnThreshold(2));
 }

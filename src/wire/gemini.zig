@@ -195,11 +195,17 @@ pub const State = struct {
         st.handle(data) catch st.call.fail("out of memory", .{});
     }
 
+    pub fn deinit(st: *State) void {
+        st.cur.deinit(std.heap.c_allocator);
+        st.cur = .empty;
+    }
+
     fn closeBlock(st: *State) Allocator.Error!void {
         if (st.cur_typ.len == 0) return;
         const a = st.call.a;
         var b = try json.object(a, .{ .type = st.cur_typ });
-        try b.object.put(a, if (eql(u8, st.cur_typ, "thinking")) "thinking" else "text", .{ .string = try a.dupe(u8, st.cur.items) });
+        const owned_text = try a.dupe(u8, st.cur.items);
+        try b.object.put(a, if (eql(u8, st.cur_typ, "thinking")) "thinking" else "text", .{ .string = owned_text });
         if (st.cur_sig.len > 0) try b.object.put(a, "_gemini_sig", .{ .string = st.cur_sig });
         try st.blocks.append(a, b);
         st.cur.clearRetainingCapacity();
@@ -211,13 +217,16 @@ pub const State = struct {
         const call = st.call;
         const a = call.a;
         const res = call.res;
-        const v = json.parseOrNull(a, data) orelse return;
+        var fba_buf: [8192]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
+        const v = json.parseBorrowedOrNull(fba.allocator(), data) orelse
+            (json.parseBorrowedOrNull(a, data) orelse return);
         if (json.get(v, "error")) |e| {
             call.fail("{s}: {s}", .{ json.strOr(e, "status", "error"), json.str(e, "message") });
             return;
         }
-        if (json.str(v, "responseId").len > 0 and res.id.len == 0) res.id = json.str(v, "responseId");
-        if (json.str(v, "modelVersion").len > 0 and res.model.len == 0) res.model = json.str(v, "modelVersion");
+        if (json.str(v, "responseId").len > 0 and res.id.len == 0) res.id = try a.dupe(u8, json.str(v, "responseId"));
+        if (json.str(v, "modelVersion").len > 0 and res.model.len == 0) res.model = try a.dupe(u8, json.str(v, "modelVersion"));
         if (json.get(v, "promptFeedback")) |pf| if (json.str(pf, "blockReason").len > 0) {
             st.blocked = true;
             call.done = true;
@@ -234,17 +243,19 @@ pub const State = struct {
                 if (json.get(part, "functionCall")) |fc| {
                     try st.closeBlock();
                     st.n_calls += 1;
-                    const gid = json.str(fc, "id");
-                    const name = json.str(fc, "name");
+                    const gid_raw = json.str(fc, "id");
+                    const gid = if (gid_raw.len > 0) try a.dupe(u8, gid_raw) else "";
+                    const name = try a.dupe(u8, json.str(fc, "name"));
                     const id = if (gid.len > 0) gid else try std.fmt.allocPrint(a, "call_{s}_{d}", .{ name, st.n_calls });
                     const args = json.get(fc, "args") orelse .null;
+                    const sig_owned: ?[]const u8 = if (sig.len > 0) try a.dupe(u8, sig) else null;
                     try st.blocks.append(a, try json.object(a, .{
                         .type = "tool_use",
                         .id = id,
                         .name = name,
-                        .input = if (args == .object) args else json.emptyObject(),
+                        .input = if (args == .object) try json.clone(a, args) else json.emptyObject(),
                         ._gemini_id = if (gid.len > 0) @as(?[]const u8, gid) else null,
-                        ._gemini_sig = if (sig.len > 0) @as(?[]const u8, sig) else null,
+                        ._gemini_sig = sig_owned,
                     }));
                     call.toolStart();
                     continue;
@@ -257,20 +268,21 @@ pub const State = struct {
                     st.cur_typ = typ;
                 }
                 if (text != null) {
-                    try st.cur.appendSlice(a, s);
+                    try st.cur.appendSlice(std.heap.c_allocator, s);
                     if (eql(u8, typ, "thinking")) call.thinking(s) else call.text(s);
                 }
                 // a signature may arrive on a later (even empty) part of the same block
-                if (sig.len > 0) st.cur_sig = sig;
+                if (sig.len > 0) st.cur_sig = try a.dupe(u8, sig);
             }
             if (json.str(cand, "finishReason").len > 0) {
-                st.finish_reason = json.str(cand, "finishReason");
+                st.finish_reason = try a.dupe(u8, json.str(cand, "finishReason"));
                 call.done = true;
             }
         }
     }
 
     pub fn finish(st: *State) void {
+        defer st.deinit();
         const call = st.call;
         const res = call.res;
         st.closeBlock() catch return call.fail("out of memory", .{});

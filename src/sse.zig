@@ -7,6 +7,9 @@ const Allocator = std.mem.Allocator;
 pub const Handler = struct {
     ctx: *anyopaque,
     func: *const fn (ctx: *anyopaque, event: []const u8, data: []const u8) void,
+    /// Optional callback invoked after a full network chunk is parsed (e.g. to
+    /// flush coalesced token deltas with zero added latency).
+    flush_fn: ?*const fn (ctx: *anyopaque) void = null,
 
     pub fn init(ptr: anytype, comptime f: fn (@TypeOf(ptr), []const u8, []const u8) void) Handler {
         const P = @TypeOf(ptr);
@@ -15,6 +18,27 @@ pub const Handler = struct {
                 f(@as(P, @ptrCast(@alignCast(ctx))), event, data);
             }
         }.call };
+    }
+
+    pub fn initWithFlush(ptr: anytype, comptime f: fn (@TypeOf(ptr), []const u8, []const u8) void, comptime fl: fn (@TypeOf(ptr)) void) Handler {
+        const P = @TypeOf(ptr);
+        return .{
+            .ctx = @ptrCast(ptr),
+            .func = struct {
+                fn call(ctx: *anyopaque, event: []const u8, data: []const u8) void {
+                    f(@as(P, @ptrCast(@alignCast(ctx))), event, data);
+                }
+            }.call,
+            .flush_fn = struct {
+                fn call(ctx: *anyopaque) void {
+                    fl(@as(P, @ptrCast(@alignCast(ctx))));
+                }
+            }.call,
+        };
+    }
+
+    pub fn flush(h: Handler) void {
+        if (h.flush_fn) |fl| fl(h.ctx);
     }
 };
 
@@ -39,13 +63,19 @@ pub const Parser = struct {
     pub fn feed(p: *Parser, chunk: []const u8) Allocator.Error!void {
         var rest = chunk;
         while (std.mem.findScalar(u8, rest, '\n')) |i| {
-            try p.line.appendSlice(p.gpa, rest[0..i]);
-            rest = rest[i + 1 ..];
-            const line = std.mem.trimEnd(u8, p.line.items, "\r");
-            try p.processLine(line);
-            p.line.clearRetainingCapacity();
+            if (p.line.items.len == 0) {
+                const line = std.mem.trimEnd(u8, rest[0..i], "\r");
+                rest = rest[i + 1 ..];
+                try p.processLine(line);
+            } else {
+                try p.line.appendSlice(p.gpa, rest[0..i]);
+                rest = rest[i + 1 ..];
+                const line = std.mem.trimEnd(u8, p.line.items, "\r");
+                try p.processLine(line);
+                p.line.clearRetainingCapacity();
+            }
         }
-        try p.line.appendSlice(p.gpa, rest);
+        if (rest.len > 0) try p.line.appendSlice(p.gpa, rest);
     }
 
     /// Flushes a trailing event that was not terminated by a blank line.

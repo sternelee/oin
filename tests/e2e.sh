@@ -310,6 +310,7 @@ EOF
 SCRIPT=s3; out=$(run "$W" --yolo --plugin "$ROOT/tests/fixtures/plugins/policy.js" -p "checks" 2>&1); rc=$?
 check "turn completes" '[ $rc -eq 0 ] && grep -q "All checks done" <<<"$out"' "$out"
 check "deferred tool hidden on turn 1" 'python3 -c "import json,sys; sys.exit(\"word_count\" in [t[\"name\"] for t in json.loads(open(\"$T/s3.rec\").readline())[\"tools\"]])"'
+check "codemode tool schema reflects configured limits" 'python3 -c "import json,sys; d=[t[\"description\"] for t in json.loads(open(\"$T/s3.rec\").readline())[\"tools\"] if t[\"name\"]==\"codemode\"][0]; sys.exit(0 if \"64 MB, 1.5s\" in d else 1)"'
 check "tool_search activates it for the next turn" 'sed -n 2p "$T/s3.rec" | grep -q "\"name\":\"word_count\""'
 check "plugin tool runs" 'grep -q "4 words" <<<"$out"'
 check "plugin prompt section in system prompt" 'head -1 "$T/s3.rec" | grep -q "House style"'
@@ -400,23 +401,42 @@ first = json.dumps(r[4]["messages"][0])
 assert "SUMMARY: wrote notes." in first and "<files-modified>" in first and "notes.txt" in first, first[:500]
 EOF
 
-# output cut off by max_tokens: continue, with a larger limit
-W="$T/wcut"; mkdir -p "$W"
+# default max_tokens uses the model's max_output (128000 on Opus 5.5);
+# an explicit smaller cap is raised to max_output after a cut-off
+W="$T/wcut"; mkdir -p "$W/.oi"
+mock ct0 <<'EOF'
+{"text":"ok"}
+EOF
+SCRIPT=ct0; out=$(run "$W" --yolo -p "hi" 2>&1)
+python3 - "$T/ct0.rec" <<'EOF' && ok "max_tokens: defaults to the model's max_output and exposes limits in <env>" || bad "default max_tokens / env limits" "$out"
+import json, sys
+r = json.loads(open(sys.argv[1]).readline())
+assert r["max_tokens"] == 128000, r["max_tokens"]
+sys_text = r["system"][0]["text"]
+assert "limits: max_steps=200" in sys_text, sys_text
+bash_tool = [t for t in r["tools"] if t["name"] == "bash"][0]
+assert "default 120000, max 1800000" in bash_tool["input_schema"]["properties"]["timeout_ms"]["description"], bash_tool
+EOF
+echo '{"max_tokens":32000,"max_steps":3,"budget_usd":1.5}' > "$W/.oi/config.json"
 mock ct <<'EOF'
 {"text":"The first half of the answer","stop_reason":"max_tokens"}
 {"tool":"write","input":{"path":"big.txt","content":"partial"},"stop_reason":"max_tokens"}
 {"text":"and the rest."}
 EOF
 SCRIPT=ct; out=$(run "$W" --yolo -p "explain" 2>&1); rc=$?
-python3 - "$T/ct.rec" <<'EOF' && ok "max_tokens: continued with a raised limit; a cut tool call is not run" || bad "max_tokens continuation" "$out"
+python3 - "$T/ct.rec" <<'EOF' && ok "max_tokens: continued with a raised limit; step warning sent before limit" || bad "max_tokens continuation" "$out"
 import json, sys
 r = [json.loads(l) for l in open(sys.argv[1])]
-assert r[0]["max_tokens"] == 64000 and r[1]["max_tokens"] == 128000, [x["max_tokens"] for x in r]
+assert r[0]["max_tokens"] == 32000 and r[1]["max_tokens"] == 128000, [x["max_tokens"] for x in r]
+sys_text = r[0]["system"][0]["text"]
+assert "limits: max_steps=3, budget=$1.50" in sys_text, sys_text
 assert "Continue exactly where it stopped" in json.dumps(r[1]["messages"][-1])
 last = json.dumps(r[2]["messages"][-1])
 assert "not executed: the response reached the output token limit" in last and "Re-issue them in smaller steps" in last, last[:600]
+assert "Step 3 of 3 (1 remaining including this step" in last, last
 EOF
 check "max_tokens: the cut write never ran" '[ $rc -eq 0 ] && [ ! -e "$W/big.txt" ] && grep -q "and the rest." <<<"$out"' "$out"
+rm -f "$W/.oi/config.json"
 
 # three cut-offs in a row stop the turn
 mock c3 <<'EOF'
@@ -713,6 +733,8 @@ mine=[r for r in rows if r.get("name")=="agent" and ("report A" in r["content"] 
 assert ["report A" in mine[0]["content"], "report B" in mine[1]["content"]]==[True,True], mine
 c=mine[0]["content"]
 assert c.startswith('<untrusted-data source="agent:explore">') and "</untrusted-data>\n[agent explore · end_turn" in c, c
+import re
+assert re.search(r"· \d+ steps? · \d+(?:\.\d+)?(?:ms|s|m) · ", c), c
 assert mine[0]["child"].startswith("s_") and mine[0]["usage"]["steps"]>=1
 kids=db.execute("select count(*) from sessions where id in (?,?) and parent_session is not null",(mine[0]["child"],mine[1]["child"])).fetchone()[0]
 assert kids==2, kids
@@ -721,19 +743,20 @@ check "the explore agent cannot write" '[ ! -e "$W/nope.txt" ] && sq "select pay
 check "sub-agent sessions stay out of the session list" '! "$OI" sessions 2>/dev/null | grep -qF "$(sq "select id from sessions where parent_session is not null limit 1")"'
 
 mock sa2 <<'EOF'
-{"tool":"agent","input":{"description":"fork it","task":"Try approach B.","context":"fork"}}
+{"tool":"agent","input":{"description":"fork it","task":"Try approach B.","context":"fork","effort":"low"}}
 {"agent":"general","text":"approach B works"}
 {"text":"ok"}
 EOF
 SCRIPT=sa2; out=$(run "$W" --yolo -p "fork please" 2>&1)
-python3 - "$T/sa2.rec" <<'EOF' && ok "a fork reuses the parent's prefix byte for byte" || bad "a fork reuses the parent's prefix byte for byte"
+python3 - "$T/sa2.rec" <<'EOF' && ok "a fork reuses the parent's prefix byte for byte (with effort + step budget)" || bad "a fork reuses the parent's prefix byte for byte"
 import json,sys
 p,c=[json.loads(l) for l in open(sys.argv[1]).read().splitlines()[:2]]
 assert c["system"]==p["system"] and c["tools"]==p["tools"], "system/tools differ"
+assert c["output_config"]["effort"]=="low", c.get("output_config")
 n=len(p["messages"])
 assert c["messages"][:n]==p["messages"][:n], "history differs"
 last=c["messages"][-1]["content"][0]
-assert last["type"]=="tool_result" and "Try approach B." in json.dumps(last), last
+assert last["type"]=="tool_result" and "Try approach B." in json.dumps(last) and "Step budget: 50 steps." in json.dumps(last), last
 EOF
 
 mock sa3 <<'EOF'
@@ -1609,6 +1632,15 @@ check "auto mode is the default and runs what the reviewer allows" '[ $rc = 0 ] 
 check "the reviewer never sees tool output" '! grep "<transcript>" "$T/r1.rec" | grep -q "42-ran"'
 check "a blocked call does not run and the agent gets the reason" '[ ! -e "$W/blocked-marker" ] && grep -q "blocked by auto-mode review: \[Test Rule\] the marker is off limits" "$T/r1.rec"' "$out"
 check "edits in the workspace skip review; protected files do not" '[ -e "$W/plain.txt" ] && [ -e "$W/.oi/notes.json" ] && [ "$(grep -c "<transcript>" "$T/r1.rec")" = 4 ]' "$(grep -c "<transcript>" "$T/r1.rec")"
+python3 - "$T/r1.rec" <<'EOF' && ok "reviewer stage 2 uses medium effort without scripted <thinking> prompt" || bad "reviewer stage 2 effort/prompt"
+import json, sys
+revs = [json.loads(l) for l in open(sys.argv[1]) if "<transcript>" in l]
+assert len(revs) == 4, len(revs)
+# revs[0] = stage1 allow, revs[1] = stage1 block, revs[2] = stage2 block, revs[3] = stage1 allow
+assert revs[1]["output_config"]["effort"] == "low" and revs[1]["max_tokens"] == 8192, revs[1]
+assert revs[2]["output_config"]["effort"] == "medium" and revs[2]["max_tokens"] == 16000, revs[2]
+assert "<thinking>" not in json.dumps(revs[2]["messages"]), revs[2]["messages"]
+EOF
 mock r2 <<'EOF'
 {"tools":[{"name":"bash","input":{"command":"touch m1"}},{"name":"bash","input":{"command":"touch m2"}},{"name":"bash","input":{"command":"touch m3"}}]}
 {"agent":"reviewer","text":"<block>yes</block><reason>[Test Rule] no markers</reason>"}

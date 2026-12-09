@@ -257,10 +257,14 @@ pub const Catalog = struct {
             const pid = e.key_ptr.*;
             const pv = e.value_ptr.*;
             const p = try cat.provider(a, pid);
-            if (json.str(pv, "name").len > 0) p.name = try a.dupe(u8, json.str(pv, "name"));
+            if (json.str(pv, "name").len > 0) p.name = try dupeIfChanged(a, p.name, json.str(pv, "name"));
             if (!p.configured) {
                 if (json.str(pv, "api").len > 0) p.api = WireApi.fromName(json.str(pv, "api"));
-                if (json.str(pv, "base_url").len > 0) p.base_url = try a.dupe(u8, std.mem.trimEnd(u8, json.str(pv, "base_url"), "/"));
+                if (json.str(pv, "base_url").len > 0) {
+                    const trimmed = std.mem.trimEnd(u8, json.str(pv, "base_url"), "/");
+                    const def = defaultBaseUrl(p.id);
+                    p.base_url = if (std.mem.eql(u8, def, trimmed)) def else try dupeIfChanged(a, p.base_url, trimmed);
+                }
                 if (json.arr(pv, "env").len > 0) p.env = try strings(a, json.arr(pv, "env"));
             }
             if (p.base_url.len == 0) p.base_url = defaultBaseUrl(pid);
@@ -268,13 +272,139 @@ pub const Catalog = struct {
         }
     }
 
-    /// Parses `text` into a scratch arena, merges it, and frees the parse.
-    /// The catalog copies every string it keeps into `a`.
+    /// Parses `text` with a streaming JSON scanner (no DOM tree) and merges
+    /// it into the catalog. Unchanged strings are reused so reloads don't leak.
     pub fn mergeText(cat: *Catalog, a: Allocator, text: []const u8) (Allocator.Error || error{InvalidRegistry})!void {
         var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer scratch.deinit();
-        const v = json.parseOrNull(scratch.allocator(), text) orelse return error.InvalidRegistry;
-        try cat.merge(a, v);
+        const sa = scratch.allocator();
+        var sc = std.json.Scanner.initCompleteInput(sa, text);
+        defer sc.deinit();
+
+        const first = sc.next() catch return error.InvalidRegistry;
+        if (first != .object_begin) {
+            // Non-object valid JSON is a no-op (matches merge's `if (doc != .object) return;`).
+            if (first == .array_begin) {
+                sc.skipUntilStackHeight(0) catch return error.InvalidRegistry;
+            } else if (first == .end_of_document or first == .object_end or first == .array_end) {
+                return error.InvalidRegistry;
+            }
+            if ((sc.next() catch return error.InvalidRegistry) != .end_of_document) return error.InvalidRegistry;
+            return;
+        }
+
+        // Per-provider/model scratch for unescaped strings & temporary arrays.
+        var temp: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer temp.deinit();
+
+        while (true) {
+            _ = temp.reset(.{ .retain_with_limit = 64 * 1024 });
+            const ta = temp.allocator();
+            const tok = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidRegistry,
+            };
+            const pid = switch (tok) {
+                .object_end => break,
+                .string, .allocated_string => |s| s,
+                else => return error.InvalidRegistry,
+            };
+            const pval = sc.peekNextTokenType() catch return error.InvalidRegistry;
+            if (pval != .object_begin) {
+                sc.skipValue() catch return error.InvalidRegistry;
+                continue;
+            }
+            _ = sc.next() catch return error.InvalidRegistry; // .object_begin
+            const p = try cat.provider(a, pid);
+
+            // Defer `models` parsing until provider-level `api`/`base_url` are known if they appear later,
+            // or parse inline (in models.json `models` is always last; handle both orders by updating inherited fields).
+            var seen_models_start: usize = p.models.count();
+            var env_buf: std.ArrayList([]const u8) = .empty;
+            var new_api: ?WireApi = null;
+            var new_base_url: []const u8 = "";
+            const old_api = p.api;
+            const old_base = p.base_url;
+
+            while (true) {
+                const ftok = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidRegistry,
+                };
+                const field = switch (ftok) {
+                    .object_end => break,
+                    .string, .allocated_string => |s| s,
+                    else => return error.InvalidRegistry,
+                };
+                if (std.mem.eql(u8, field, "name")) {
+                    if (try scanOptStr(&sc, ta)) |s| if (s.len > 0) {
+                        p.name = try dupeIfChanged(a, p.name, s);
+                    };
+                } else if (std.mem.eql(u8, field, "api")) {
+                    if (try scanOptStr(&sc, ta)) |s| if (s.len > 0) {
+                        if (!p.configured) {
+                            p.api = WireApi.fromName(s);
+                            new_api = p.api;
+                        }
+                    };
+                } else if (std.mem.eql(u8, field, "base_url")) {
+                    if (try scanOptStr(&sc, ta)) |s| if (s.len > 0) {
+                        if (!p.configured) {
+                            const trimmed = std.mem.trimEnd(u8, s, "/");
+                            const def = defaultBaseUrl(p.id);
+                            p.base_url = if (std.mem.eql(u8, def, trimmed)) def else try dupeIfChanged(a, p.base_url, trimmed);
+                            new_base_url = p.base_url;
+                        }
+                    };
+                } else if (std.mem.eql(u8, field, "env")) {
+                    if ((sc.peekNextTokenType() catch return error.InvalidRegistry) == .array_begin) {
+                        _ = sc.next() catch return error.InvalidRegistry;
+                        env_buf.clearRetainingCapacity();
+                        while (true) {
+                            const et = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => return error.InvalidRegistry,
+                            };
+                            switch (et) {
+                                .array_end => break,
+                                .string, .allocated_string => |s| try env_buf.append(ta, s),
+                                .object_begin, .array_begin => sc.skipUntilStackHeight(sc.stackHeight() - 1) catch return error.InvalidRegistry,
+                                else => {},
+                            }
+                        }
+                        if (!p.configured and env_buf.items.len > 0) {
+                            p.env = try dupeStringListIfChanged(a, p.env, env_buf.items);
+                        }
+                    } else {
+                        sc.skipValue() catch return error.InvalidRegistry;
+                    }
+                } else if (std.mem.eql(u8, field, "models")) {
+                    if (p.base_url.len == 0) p.base_url = defaultBaseUrl(p.id);
+                    if ((sc.peekNextTokenType() catch return error.InvalidRegistry) == .object_begin) {
+                        _ = sc.next() catch return error.InvalidRegistry;
+                        seen_models_start = p.models.count();
+                        try parseModelsStream(&sc, a, ta, p);
+                    } else {
+                        sc.skipValue() catch return error.InvalidRegistry;
+                    }
+                } else {
+                    sc.skipValue() catch return error.InvalidRegistry;
+                }
+            }
+            if (p.base_url.len == 0) p.base_url = defaultBaseUrl(p.id);
+            // If `api` or `base_url` appeared after `models`, fix up models that inherited defaults.
+            if (seen_models_start < p.models.count() and (new_api != null or new_base_url.len > 0)) {
+                for (p.models.values()[seen_models_start..]) |*m| {
+                    if (new_api) |na| if (m.api == old_api) {
+                        m.api = na;
+                    };
+                    if (new_base_url.len > 0 and std.mem.eql(u8, m.base_url, old_base)) {
+                        m.base_url = new_base_url;
+                    }
+                }
+            }
+        }
+        if ((sc.next() catch return error.InvalidRegistry) != .end_of_document) return error.InvalidRegistry;
     }
 
     /// User providers from config.json:
@@ -352,6 +482,18 @@ pub const Catalog = struct {
         cat.loaded = true;
     }
 
+    /// Exact lookup without unknown-model fallback (used to decide whether
+    /// to lazily load the full catalog cache).
+    pub fn resolveExact(cat: *const Catalog, ref_: []const u8) ?Model {
+        if (std.mem.findScalar(u8, ref_, '/')) |i| if (i > 0) {
+            const pid = ref_[0..i];
+            const mid = ref_[i + 1 ..];
+            const p = cat.providers.get(pid) orelse return null;
+            return p.models.get(mid);
+        };
+        return cat.resolve(ref_);
+    }
+
     /// "provider/model" or a bare model id. Bare ids prefer first-party providers.
     pub fn resolve(cat: *const Catalog, ref_: []const u8) ?Model {
         if (std.mem.findScalar(u8, ref_, '/')) |i| if (i > 0) {
@@ -394,30 +536,366 @@ pub fn lessStr(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.lessThan(u8, x, y);
 }
 
+fn dupeIfChanged(a: Allocator, existing: []const u8, next: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.eql(u8, existing, next)) return existing;
+    return a.dupe(u8, next);
+}
+
+fn dupeStringListIfChanged(a: Allocator, existing: []const []const u8, next: []const []const u8) Allocator.Error![]const []const u8 {
+    if (existing.len == next.len) {
+        var same = true;
+        for (existing, next) |x, y| {
+            if (!std.mem.eql(u8, x, y)) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return existing;
+    }
+    const out = try a.alloc([]const u8, next.len);
+    for (next, 0..) |s, i| out[i] = try a.dupe(u8, s);
+    return out;
+}
+
+fn internEffort(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    const known = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    for (known) |k| if (std.mem.eql(u8, s, k)) return k;
+    return a.dupe(u8, s);
+}
+
+const common_efforts = [_][]const []const u8{
+    &.{ "low", "medium", "high" },
+    &.{ "low", "medium", "high", "xhigh", "max" },
+    &.{ "low", "medium", "high", "xhigh" },
+    &.{ "none", "low", "medium", "high", "xhigh", "max" },
+    &.{ "none", "low", "medium", "high", "xhigh" },
+    &.{ "none", "low", "medium", "high" },
+    &.{ "minimal", "low", "medium", "high" },
+    &.{ "minimal", "low", "medium", "high", "xhigh" },
+    &.{ "low", "high", "max" },
+    &.{ "low", "high" },
+};
+
+fn internEfforts(a: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
+    if (list.len == 0) return &.{};
+    for (common_efforts) |preset| {
+        if (preset.len != list.len) continue;
+        var match = true;
+        for (preset, list) |x, y| {
+            if (!std.mem.eql(u8, x, y)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return preset;
+    }
+    const out = try a.alloc([]const u8, list.len);
+    for (list, 0..) |s, i| out[i] = try internEffort(a, s);
+    return out;
+}
+
+fn scanOptStr(sc: *std.json.Scanner, ta: Allocator) (Allocator.Error || error{InvalidRegistry})!?[]const u8 {
+    const tt = sc.peekNextTokenType() catch return error.InvalidRegistry;
+    if (tt != .string) {
+        sc.skipValue() catch return error.InvalidRegistry;
+        return null;
+    }
+    const tok = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRegistry,
+    };
+    return switch (tok) {
+        .string, .allocated_string => |s| s,
+        else => error.InvalidRegistry,
+    };
+}
+
+fn scanIntOr(sc: *std.json.Scanner, ta: Allocator, default: i64) (Allocator.Error || error{InvalidRegistry})!i64 {
+    const tt = sc.peekNextTokenType() catch return error.InvalidRegistry;
+    if (tt != .number) {
+        sc.skipValue() catch return error.InvalidRegistry;
+        return default;
+    }
+    const tok = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRegistry,
+    };
+    const s = switch (tok) {
+        .number, .allocated_number => |num| num,
+        else => return error.InvalidRegistry,
+    };
+    if (std.fmt.parseInt(i64, s, 10)) |n| return n else |_| {}
+    if (std.fmt.parseFloat(f64, s)) |f| return @intFromFloat(f) else |_| return default;
+}
+
+fn scanFloat(sc: *std.json.Scanner, ta: Allocator) (Allocator.Error || error{InvalidRegistry})!f64 {
+    const tt = sc.peekNextTokenType() catch return error.InvalidRegistry;
+    if (tt != .number) {
+        sc.skipValue() catch return error.InvalidRegistry;
+        return 0;
+    }
+    const tok = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRegistry,
+    };
+    const s = switch (tok) {
+        .number, .allocated_number => |num| num,
+        else => return error.InvalidRegistry,
+    };
+    return std.fmt.parseFloat(f64, s) catch 0;
+}
+
+fn scanBoolOr(sc: *std.json.Scanner, default: bool) error{InvalidRegistry}!bool {
+    const tt = sc.peekNextTokenType() catch return error.InvalidRegistry;
+    switch (tt) {
+        .true => {
+            _ = sc.next() catch return error.InvalidRegistry;
+            return true;
+        },
+        .false => {
+            _ = sc.next() catch return error.InvalidRegistry;
+            return false;
+        },
+        else => {
+            sc.skipValue() catch return error.InvalidRegistry;
+            return default;
+        },
+    }
+}
+
+fn parseModelsStream(sc: *std.json.Scanner, a: Allocator, ta: Allocator, p: *Provider) (Allocator.Error || error{InvalidRegistry})!void {
+    var efforts_buf: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        const mtok = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRegistry,
+        };
+        const mid_in = switch (mtok) {
+            .object_end => break,
+            .string, .allocated_string => |s| s,
+            else => return error.InvalidRegistry,
+        };
+        const existing = p.models.get(mid_in);
+        const mid = if (existing) |em| em.id else try a.dupe(u8, mid_in);
+        var m: Model = .{
+            .provider = p.id,
+            .id = mid,
+            .name = mid,
+            .api = p.api,
+            .base_url = p.base_url,
+            .context_window = 128000,
+            .max_output = 16384,
+            .temperature = true,
+        };
+        var has_pdf = false;
+        var has_audio = false;
+        var reasoning_flag = false;
+
+        if ((sc.peekNextTokenType() catch return error.InvalidRegistry) == .object_begin) {
+            _ = sc.next() catch return error.InvalidRegistry;
+            while (true) {
+                const ktok = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidRegistry,
+                };
+                const key = switch (ktok) {
+                    .object_end => break,
+                    .string, .allocated_string => |s| s,
+                    else => return error.InvalidRegistry,
+                };
+                if (std.mem.eql(u8, key, "name")) {
+                    if (try scanOptStr(sc, ta)) |s| {
+                        if (s.len == 0 or std.mem.eql(u8, s, mid)) {
+                            m.name = mid;
+                        } else if (existing) |em| {
+                            m.name = try dupeIfChanged(a, em.name, s);
+                        } else {
+                            m.name = try a.dupe(u8, s);
+                        }
+                    }
+                } else if (std.mem.eql(u8, key, "context")) {
+                    const n = try scanIntOr(sc, ta, 128000);
+                    m.context_window = @intCast(std.math.clamp(n, 0, std.math.maxInt(u32)));
+                } else if (std.mem.eql(u8, key, "max_output")) {
+                    const n = try scanIntOr(sc, ta, 16384);
+                    m.max_output = @intCast(std.math.clamp(n, 0, std.math.maxInt(u32)));
+                } else if (std.mem.eql(u8, key, "reasoning")) {
+                    reasoning_flag = try scanBoolOr(sc, false);
+                } else if (std.mem.eql(u8, key, "efforts")) {
+                    if ((sc.peekNextTokenType() catch return error.InvalidRegistry) == .array_begin) {
+                        _ = sc.next() catch return error.InvalidRegistry;
+                        efforts_buf.clearRetainingCapacity();
+                        while (true) {
+                            const et = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => return error.InvalidRegistry,
+                            };
+                            switch (et) {
+                                .array_end => break,
+                                .string, .allocated_string => |s| try efforts_buf.append(ta, s),
+                                .object_begin, .array_begin => sc.skipUntilStackHeight(sc.stackHeight() - 1) catch return error.InvalidRegistry,
+                                else => {},
+                            }
+                        }
+                        m.efforts = try internEfforts(a, efforts_buf.items);
+                    } else {
+                        sc.skipValue() catch return error.InvalidRegistry;
+                    }
+                } else if (std.mem.eql(u8, key, "temperature")) {
+                    m.temperature = try scanBoolOr(sc, true);
+                } else if (std.mem.eql(u8, key, "images")) {
+                    m.images = try scanBoolOr(sc, false);
+                } else if (std.mem.eql(u8, key, "pdf")) {
+                    has_pdf = true;
+                    m.pdf = try scanBoolOr(sc, false);
+                } else if (std.mem.eql(u8, key, "audio")) {
+                    has_audio = true;
+                    m.audio = try scanBoolOr(sc, false);
+                } else if (std.mem.eql(u8, key, "cost")) {
+                    if ((sc.peekNextTokenType() catch return error.InvalidRegistry) == .object_begin) {
+                        _ = sc.next() catch return error.InvalidRegistry;
+                        while (true) {
+                            const ct = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => return error.InvalidRegistry,
+                            };
+                            const ck = switch (ct) {
+                                .object_end => break,
+                                .string, .allocated_string => |s| s,
+                                else => return error.InvalidRegistry,
+                            };
+                            if (std.mem.eql(u8, ck, "input")) {
+                                m.cost.input = try scanFloat(sc, ta);
+                            } else if (std.mem.eql(u8, ck, "output")) {
+                                m.cost.output = try scanFloat(sc, ta);
+                            } else if (std.mem.eql(u8, ck, "cache_read")) {
+                                m.cost.cache_read = try scanFloat(sc, ta);
+                            } else if (std.mem.eql(u8, ck, "cache_write")) {
+                                m.cost.cache_write = try scanFloat(sc, ta);
+                            } else {
+                                sc.skipValue() catch return error.InvalidRegistry;
+                            }
+                        }
+                    } else {
+                        sc.skipValue() catch return error.InvalidRegistry;
+                    }
+                } else if (std.mem.eql(u8, key, "fast")) {
+                    if ((sc.peekNextTokenType() catch return error.InvalidRegistry) == .object_begin) {
+                        _ = sc.next() catch return error.InvalidRegistry;
+                        while (true) {
+                            const ft = sc.nextAlloc(ta, .alloc_if_needed) catch |e| switch (e) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => return error.InvalidRegistry,
+                            };
+                            const fk = switch (ft) {
+                                .object_end => break,
+                                .string, .allocated_string => |s| s,
+                                else => return error.InvalidRegistry,
+                            };
+                            if (std.mem.eql(u8, fk, "tier")) {
+                                if (try scanOptStr(sc, ta)) |s| m.fast_tier = pickFastTier(s);
+                            } else if (std.mem.eql(u8, fk, "factor")) {
+                                const f = try scanFloat(sc, ta);
+                                if (f > 0) m.fast_factor = f;
+                            } else {
+                                sc.skipValue() catch return error.InvalidRegistry;
+                            }
+                        }
+                    } else {
+                        sc.skipValue() catch return error.InvalidRegistry;
+                    }
+                } else if (std.mem.eql(u8, key, "api")) {
+                    if (try scanOptStr(sc, ta)) |s| if (s.len > 0) {
+                        m.api = WireApi.fromName(s);
+                    };
+                } else if (std.mem.eql(u8, key, "base_url")) {
+                    if (try scanOptStr(sc, ta)) |s| if (s.len > 0) {
+                        const trimmed = std.mem.trimEnd(u8, s, "/");
+                        if (std.mem.eql(u8, trimmed, p.base_url)) {
+                            m.base_url = p.base_url;
+                        } else if (existing) |em| {
+                            m.base_url = try dupeIfChanged(a, em.base_url, trimmed);
+                        } else {
+                            m.base_url = try a.dupe(u8, trimmed);
+                        }
+                    };
+                } else {
+                    sc.skipValue() catch return error.InvalidRegistry;
+                }
+            }
+        } else {
+            sc.skipValue() catch return error.InvalidRegistry;
+        }
+
+        m.reasoning = reasoning_flag or m.efforts.len > 0;
+        if (!has_pdf and m.images) {
+            if (m.api == .anthropic_messages or m.api == .google_generative or
+                (m.api == .openai_responses and (std.mem.eql(u8, p.id, "openai") or std.mem.eql(u8, p.id, "codex"))))
+            {
+                m.pdf = true;
+            }
+        }
+        if (!has_audio and m.images and m.api == .google_generative) {
+            m.audio = true;
+        }
+        try p.models.put(a, m.id, m);
+    }
+}
+
+/// Validates that `text` is a non-empty JSON object without building a DOM tree.
+fn isNonEmptyJsonObject(a: Allocator, text: []const u8) bool {
+    var sc = std.json.Scanner.initCompleteInput(a, text);
+    defer sc.deinit();
+    if ((sc.next() catch return false) != .object_begin) return false;
+    const second = sc.peekNextTokenType() catch return false;
+    if (second == .object_end) return false;
+    sc.skipUntilStackHeight(0) catch return false;
+    return (sc.next() catch return false) == .end_of_document;
+}
+
 fn strings(a: Allocator, xs: []const json.Value) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (xs) |x| if (json.asStr(x)) |s| try out.append(a, try a.dupe(u8, s));
     return out.toOwnedSlice(a);
 }
 
+fn effortStrings(a: Allocator, xs: []const json.Value) Allocator.Error![]const []const u8 {
+    if (xs.len == 0) return &.{};
+    var buf: [16][]const u8 = undefined;
+    if (xs.len <= buf.len) {
+        var n: usize = 0;
+        for (xs) |x| if (json.asStr(x)) |s| {
+            buf[n] = s;
+            n += 1;
+        };
+        return internEfforts(a, buf[0..n]);
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    for (xs) |x| if (json.asStr(x)) |s| try out.append(a, try internEffort(a, s));
+    return out.toOwnedSlice(a);
+}
+
 /// One model of a catalog or config provider. Unknown limits get
 /// conservative defaults.
 fn modelFromJson(a: Allocator, p: *Provider, mid_in: []const u8, mv: json.Value) Allocator.Error!Model {
-    const mid = try a.dupe(u8, mid_in);
+    const existing = p.models.get(mid_in);
+    const mid = if (existing) |em| em.id else try a.dupe(u8, mid_in);
     const u32Of = struct {
         fn f(v: json.Value, key: []const u8, default: i64) u32 {
             return @intCast(std.math.clamp(json.intOr(v, key, default), 0, std.math.maxInt(u32)));
         }
     }.f;
+    const raw_name = json.strOr(mv, "name", mid);
+    const mname = if (std.mem.eql(u8, raw_name, mid)) mid else if (existing) |em| try dupeIfChanged(a, em.name, raw_name) else try a.dupe(u8, raw_name);
     var m: Model = .{
         .provider = p.id,
         .id = mid,
-        .name = try a.dupe(u8, json.strOr(mv, "name", mid)),
+        .name = mname,
         .api = p.api,
         .base_url = p.base_url,
         .context_window = u32Of(mv, "context", 128000),
         .max_output = u32Of(mv, "max_output", 16384),
-        .efforts = try strings(a, json.arr(mv, "efforts")),
+        .efforts = try effortStrings(a, json.arr(mv, "efforts")),
         .temperature = json.boolOr(mv, "temperature", true),
         .images = json.boolean(mv, "images"),
         .pdf = json.boolean(mv, "pdf"),
@@ -432,7 +910,10 @@ fn modelFromJson(a: Allocator, p: *Provider, mid_in: []const u8, mv: json.Value)
     };
     // a gateway may serve a model over another API (OpenCode Zen)
     if (json.str(mv, "api").len > 0) m.api = WireApi.fromName(json.str(mv, "api"));
-    if (json.str(mv, "base_url").len > 0) m.base_url = try a.dupe(u8, std.mem.trimEnd(u8, json.str(mv, "base_url"), "/"));
+    if (json.str(mv, "base_url").len > 0) {
+        const trimmed = std.mem.trimEnd(u8, json.str(mv, "base_url"), "/");
+        m.base_url = if (std.mem.eql(u8, trimmed, p.base_url)) p.base_url else if (existing) |em| try dupeIfChanged(a, em.base_url, trimmed) else try a.dupe(u8, trimmed);
+    }
     // Older cached catalogs only list `images`: infer PDF/audio for native multimodal APIs when omitted.
     if (json.get(mv, "pdf") == null and m.images) {
         if (m.api == .anthropic_messages or m.api == .google_generative or
@@ -549,8 +1030,7 @@ pub fn download(k: *Kernel, a: Allocator, revalidate: bool) RefreshError!Downloa
         return .unchanged;
     }
     if (res.status != 200 or res.truncated) return error.FetchFailed;
-    const v = json.parseOrNull(a, res.body) orelse return error.InvalidRegistry;
-    if (v != .object or v.object.count() == 0) return error.InvalidRegistry;
+    if (!isNonEmptyJsonObject(a, res.body)) return error.InvalidRegistry;
     // written aside and renamed in, so a cancelled or concurrent download
     // never leaves half a catalog behind
     var rnd: [8]u8 = undefined;

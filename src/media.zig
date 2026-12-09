@@ -461,6 +461,7 @@ pub fn decodeBase64(a: Allocator, b64_in: []const u8, limit: usize) error{ OutOf
     const n = dec.calcSizeForSlice(b64) catch return error.InvalidBase64;
     if (n > limit) return error.TooLarge;
     const raw = try a.alloc(u8, n);
+    errdefer a.free(raw);
     dec.decode(raw, b64) catch return error.InvalidBase64;
     return raw;
 }
@@ -473,13 +474,14 @@ pub fn decodedLen(b64: []const u8) usize {
 }
 
 /// Validates an image given as base64 by a client (ACP, HTTP, plugins).
-pub fn fromBase64(a: Allocator, media_type: []const u8, b64_in: []const u8) LoadError!Image {
+pub fn fromBase64(_: Allocator, media_type: []const u8, b64_in: []const u8) LoadError!Image {
     const b64 = std.mem.trim(u8, b64_in, " \t\r\n");
-    const raw = decodeBase64(a, b64, max_bytes) catch |e| return switch (e) {
+    const raw = decodeBase64(std.heap.c_allocator, b64, max_bytes) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.InvalidBase64 => error.NotAnImage,
     };
+    defer std.heap.c_allocator.free(raw);
     const f = sniffImage(raw) orelse return error.NotAnImage;
     if (Format.fromMediaType(media_type)) |declared| {
         if (declared != f) return error.NotAnImage;
@@ -491,13 +493,14 @@ pub fn fromBase64(a: Allocator, media_type: []const u8, b64_in: []const u8) Load
 }
 
 /// Validates an audio clip given as base64 by a client (ACP, HTTP).
-pub fn audioFromBase64(a: Allocator, media_type: []const u8, b64_in: []const u8, name: []const u8) LoadError!Attachment {
+pub fn audioFromBase64(_: Allocator, media_type: []const u8, b64_in: []const u8, name: []const u8) LoadError!Attachment {
     const b64 = std.mem.trim(u8, b64_in, " \t\r\n");
-    const raw = decodeBase64(a, b64, max_file_bytes) catch |e| return switch (e) {
+    const raw = decodeBase64(std.heap.c_allocator, b64, max_file_bytes) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.FileTooLarge,
         error.InvalidBase64 => error.NotAudio,
     };
+    defer std.heap.c_allocator.free(raw);
     const f = sniff(raw) orelse return error.NotAudio;
     if (f.kind() != .audio) return error.NotAudio;
     if (Format.fromMediaType(media_type)) |declared| {

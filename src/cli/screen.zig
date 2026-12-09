@@ -110,9 +110,10 @@ pub fn runeCount(s: []const u8) usize {
 /// returns the columns used.
 pub fn writeFit(w: *std.Io.Writer, s: []const u8, width: i32) i32 {
     if (width <= 0) return 0;
-    if (strWidth(s) <= width) {
+    const sw = strWidth(s);
+    if (sw <= width) {
         w.writeAll(s) catch {};
-        return strWidth(s);
+        return sw;
     }
     var used: i32 = 0;
     var it: Runes = .{ .s = s };
@@ -228,13 +229,19 @@ pub fn layoutAnsi(a: Allocator, out: *std.ArrayList([]Cell), text: []const u8, w
     const s = std.mem.trimEnd(u8, text, "\n");
     const hang: usize = if (width > hang_in + 8) @intCast(@max(hang_in, 0)) else 0;
     var st = base;
+    // Build rows in a reusable scratch buffer backed by c_allocator, then copy
+    // exact-sized slices into `a` (eliminates ~2x dead growth waste in cache arenas).
+    const tmp_a = std.heap.c_allocator;
     var row: std.ArrayList(Cell) = .empty;
+    defer row.deinit(tmp_a);
+    var next_row: std.ArrayList(Cell) = .empty;
+    defer next_row.deinit(tmp_a);
     const L = struct {
-        fn put(al: Allocator, o: *std.ArrayList([]Cell), rw_: *std.ArrayList(Cell), r: u21, cst: Style, bst: Style, wid: i32, hg: usize) Allocator.Error!void {
+        fn put(al: Allocator, ta: Allocator, o: *std.ArrayList([]Cell), rw_: *std.ArrayList(Cell), nr_: *std.ArrayList(Cell), r: u21, cst: Style, bst: Style, wid: i32, hg: usize) Allocator.Error!void {
             const w = runeWidth(r);
             if (@as(i32, @intCast(rw_.items.len)) + w > wid) {
-                var nr: std.ArrayList(Cell) = .empty;
-                try nr.appendNTimes(al, .{ .r = ' ', .st = bst }, hg);
+                nr_.clearRetainingCapacity();
+                try nr_.appendNTimes(ta, .{ .r = ' ', .st = bst }, hg);
                 var brk: ?usize = null;
                 var k = rw_.items.len;
                 while (k > hg + 1) {
@@ -246,16 +253,16 @@ pub fn layoutAnsi(a: Allocator, out: *std.ArrayList([]Cell), text: []const u8, w
                 }
                 if (brk) |b| {
                     if (r != ' ' and @as(i32, @intCast(rw_.items.len - b - 1 + hg)) < wid - 8) {
-                        try nr.appendSlice(al, rw_.items[b + 1 ..]);
+                        try nr_.appendSlice(ta, rw_.items[b + 1 ..]);
                         rw_.shrinkRetainingCapacity(b);
                     }
                 }
-                try o.append(al, rw_.items);
-                rw_.* = nr;
+                try o.append(al, try al.dupe(Cell, rw_.items));
+                std.mem.swap(std.ArrayList(Cell), rw_, nr_);
                 if (r == ' ' and rw_.items.len == hg) return; // no space at the start of a wrapped row
             }
-            try rw_.append(al, .{ .r = r, .st = cst });
-            if (w == 2) try rw_.append(al, .{ .r = 0, .st = cst });
+            try rw_.append(ta, .{ .r = r, .st = cst });
+            if (w == 2) try rw_.append(ta, .{ .r = 0, .st = cst });
         }
     };
     var i: usize = 0;
@@ -271,8 +278,8 @@ pub fn layoutAnsi(a: Allocator, out: *std.ArrayList([]Cell), text: []const u8, w
             continue;
         }
         if (b == '\n') {
-            try out.append(a, row.items);
-            row = .empty;
+            try out.append(a, try a.dupe(Cell, row.items));
+            row.clearRetainingCapacity();
             i += 1;
             continue;
         }
@@ -287,13 +294,13 @@ pub fn layoutAnsi(a: Allocator, out: *std.ArrayList([]Cell), text: []const u8, w
         };
         i += n;
         if (r == '\t') {
-            for (0..4) |_| try L.put(a, out, &row, ' ', st, base, width, hang);
+            for (0..4) |_| try L.put(a, tmp_a, out, &row, &next_row, ' ', st, base, width, hang);
             continue;
         }
         if (r < 0x20 or r == 0x7f) continue;
-        try L.put(a, out, &row, r, st, base, width, hang);
+        try L.put(a, tmp_a, out, &row, &next_row, r, st, base, width, hang);
     }
-    try out.append(a, row.items);
+    try out.append(a, try a.dupe(Cell, row.items));
 }
 
 // ---- the buffer ---------------------------------------------------------------------
@@ -302,6 +309,8 @@ pub const Buf = struct {
     w: i32 = 0,
     h: i32 = 0,
     cells: std.ArrayList(Cell) = .empty,
+    last_cursor: ?Cursor = null,
+    has_flushed: bool = false,
 
     pub fn deinit(b: *Buf, gpa: Allocator) void {
         b.cells.deinit(gpa);
@@ -310,6 +319,7 @@ pub const Buf = struct {
     pub fn resize(b: *Buf, gpa: Allocator, w: i32, h: i32, fill_with: Cell) void {
         b.w = w;
         b.h = h;
+        b.has_flushed = false;
         b.cells.resize(gpa, @intCast(@max(w * h, 0))) catch {
             b.w = 0;
             b.h = 0;
@@ -387,20 +397,25 @@ pub const Buf = struct {
     pub fn box(b: *Buf, x: i32, y: i32, w: i32, hh: i32, border_st: Style, o: BoxOptions) void {
         if (w < 2 or hh < 2) return;
         b.fill(x, y, w, hh, .{});
+        const put = struct {
+            fn f(buf: *Buf, px: i32, py: i32, r: u21, st: Style) void {
+                if (px >= 0 and px < buf.w and py >= 0 and py < buf.h) buf.at(px, py).* = .{ .r = r, .st = st };
+            }
+        }.f;
         var xx = x + 1;
         while (xx < x + w - 1) : (xx += 1) {
-            _ = b.text(xx, y, "─", border_st);
-            _ = b.text(xx, y + hh - 1, "─", border_st);
+            put(b, xx, y, '─', border_st);
+            put(b, xx, y + hh - 1, '─', border_st);
         }
         var yy = y + 1;
         while (yy < y + hh - 1) : (yy += 1) {
-            _ = b.text(x, yy, "│", border_st);
-            _ = b.text(x + w - 1, yy, "│", border_st);
+            put(b, x, yy, '│', border_st);
+            put(b, x + w - 1, yy, '│', border_st);
         }
-        _ = b.text(x, y, "╭", border_st);
-        _ = b.text(x + w - 1, y, "╮", border_st);
-        _ = b.text(x, y + hh - 1, "╰", border_st);
-        _ = b.text(x + w - 1, y + hh - 1, "╯", border_st);
+        put(b, x, y, '╭', border_st);
+        put(b, x + w - 1, y, '╮', border_st);
+        put(b, x, y + hh - 1, '╰', border_st);
+        put(b, x + w - 1, y + hh - 1, '╯', border_st);
         var buf: [512]u8 = undefined;
         if (o.title.len > 0) {
             const t = std.fmt.bufPrint(&buf, " {s} ", .{o.title}) catch o.title;
@@ -415,14 +430,21 @@ pub const Buf = struct {
 
 pub const Cursor = struct { x: i32, y: i32 };
 
+fn cursorEql(a: ?Cursor, b: ?Cursor) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return a.?.x == b.?.x and a.?.y == b.?.y;
+}
+
 /// Writes the cells of `cur` that differ from `prev` (one span per row),
-/// then copies `cur` into `prev`.
+/// then copies `cur` into `prev`. Skips all output and `@memcpy` when nothing changed.
 pub fn flush(cur: *const Buf, prev: *Buf, cursor: ?Cursor, w: *std.Io.Writer) void {
-    w.writeAll("\x1b[?2026h\x1b[?25l") catch {};
-    var st: Style = .{ .fg = std.math.maxInt(u32) }; // forces the first SGR
     const W: usize = @intCast(cur.w);
+    const H: usize = @intCast(cur.h);
+    var any_diff = false;
+    var st: Style = .{ .fg = std.math.maxInt(u32) }; // forces the first SGR
     var y: usize = 0;
-    while (y < @as(usize, @intCast(cur.h))) : (y += 1) {
+    while (y < H) : (y += 1) {
         const row = cur.cells.items[y * W ..][0..W];
         const old = prev.cells.items[y * W ..][0..W];
         var first: ?usize = null;
@@ -434,6 +456,10 @@ pub fn flush(cur: *const Buf, prev: *Buf, cursor: ?Cursor, w: *std.Io.Writer) vo
             }
         }
         var f = first orelse continue;
+        if (!any_diff) {
+            any_diff = true;
+            w.writeAll("\x1b[?2026h\x1b[?25l") catch {};
+        }
         if (f > 0 and row[f].r == 0) f -= 1;
         w.print("\x1b[{d};{d}H", .{ y + 1, f + 1 }) catch {};
         for (row[f .. last + 1]) |cl| {
@@ -444,11 +470,24 @@ pub fn flush(cur: *const Buf, prev: *Buf, cursor: ?Cursor, w: *std.Io.Writer) vo
             }
             writeRune(w, cl.r);
         }
+        @memcpy(old[f .. last + 1], row[f .. last + 1]);
     }
+    if (!any_diff) {
+        if (prev.has_flushed and cursorEql(prev.last_cursor, cursor)) return;
+        prev.has_flushed = true;
+        prev.last_cursor = cursor;
+        if (cursor) |cp| {
+            w.print("\x1b[{d};{d}H\x1b[?25h", .{ cp.y + 1, cp.x + 1 }) catch {};
+        } else {
+            w.writeAll("\x1b[?25l") catch {};
+        }
+        return;
+    }
+    prev.has_flushed = true;
+    prev.last_cursor = cursor;
     w.writeAll("\x1b[0m") catch {};
     if (cursor) |cp| w.print("\x1b[{d};{d}H\x1b[?25h", .{ cp.y + 1, cp.x + 1 }) catch {};
     w.writeAll("\x1b[?2026l") catch {};
-    @memcpy(prev.cells.items, cur.cells.items);
 }
 
 // ---- tests --------------------------------------------------------------------------

@@ -36,8 +36,29 @@ pub const Db = struct {
         return .{ .handle = h.? };
     }
 
+    pub fn openReadOnly(path: []const u8) Error!Db {
+        var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (path.len >= buf.len) return error.Sqlite;
+        @memcpy(buf[0..path.len], path);
+        buf[path.len] = 0;
+        var h: ?*c.sqlite3 = null;
+        const flags = c.SQLITE_OPEN_READONLY | c.SQLITE_OPEN_NOMUTEX;
+        const rc = c.sqlite3_open_v2(@ptrCast(&buf), &h, flags, null);
+        if (rc != c.SQLITE_OK) {
+            if (h) |x| _ = c.sqlite3_close_v2(x);
+            return error.Sqlite;
+        }
+        _ = c.sqlite3_busy_timeout(h, 5000);
+        return .{ .handle = h.? };
+    }
+
     pub fn close(db: Db) void {
         _ = c.sqlite3_close_v2(db.handle);
+    }
+
+    /// Releases unused pager cache and lookaside memory held by this connection.
+    pub fn releaseMemory(db: Db) void {
+        _ = c.sqlite3_db_release_memory(db.handle);
     }
 
     /// The message of the most recent failure on this connection.
@@ -55,14 +76,18 @@ pub const Db = struct {
         if (c.sqlite3_prepare_v2(db.handle, sql.ptr, @intCast(sql.len), &h, null) != c.SQLITE_OK) return error.Sqlite;
         var st: Stmt = .{ .handle = h.? };
         errdefer st.deinit();
-        try st.bindAll(args);
+        try st.bindAll(args, false);
         return st;
     }
 
-    /// Prepares, binds and steps a statement that returns no rows.
+    /// Prepares, binds (zero-copy SQLITE_STATIC since args outlive step/deinit),
+    /// and steps a statement that returns no rows.
     pub fn run(db: Db, sql: []const u8, args: anytype) Error!void {
-        var st = try db.prepare(sql, args);
+        var h: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(db.handle, sql.ptr, @intCast(sql.len), &h, null) != c.SQLITE_OK) return error.Sqlite;
+        var st: Stmt = .{ .handle = h.? };
         defer st.deinit();
+        try st.bindAll(args, true);
         _ = try st.step();
     }
 
@@ -87,22 +112,23 @@ pub const Stmt = struct {
         };
     }
 
-    fn bindAll(st: *Stmt, args: anytype) Error!void {
+    fn bindAll(st: *Stmt, args: anytype, comptime static_slices: bool) Error!void {
         const fields = @typeInfo(@TypeOf(args)).@"struct".field_names;
-        inline for (fields, 0..) |name, i| try st.bind(@intCast(i + 1), @field(args, name));
+        inline for (fields, 0..) |name, i| try st.bind(@intCast(i + 1), @field(args, name), static_slices);
     }
 
-    fn bind(st: *Stmt, idx: c_int, v: anytype) Error!void {
+    fn bind(st: *Stmt, idx: c_int, v: anytype, comptime static_slices: bool) Error!void {
         const T = @TypeOf(v);
+        const dtor: c.sqlite3_destructor_type = if (static_slices) null else transientFn();
         const rc = switch (@typeInfo(T)) {
             .null => c.sqlite3_bind_null(st.handle, idx),
-            .optional => if (v) |x| return st.bind(idx, x) else c.sqlite3_bind_null(st.handle, idx),
+            .optional => if (v) |x| return st.bind(idx, x, static_slices) else c.sqlite3_bind_null(st.handle, idx),
             .bool => c.sqlite3_bind_int64(st.handle, idx, @intFromBool(v)),
             .int, .comptime_int => c.sqlite3_bind_int64(st.handle, idx, @intCast(v)),
             else => if (T == Blob)
-                c.sqlite3_bind_blob(st.handle, idx, v.bytes.ptr, @intCast(v.bytes.len), transientFn())
+                c.sqlite3_bind_blob(st.handle, idx, if (v.bytes.len == 0) "" else v.bytes.ptr, @intCast(v.bytes.len), dtor)
             else
-                c.sqlite3_bind_text(st.handle, idx, textPtr(v), @intCast(textLen(v)), transientFn()),
+                c.sqlite3_bind_text(st.handle, idx, textPtr(v), @intCast(textLen(v)), dtor),
         };
         if (rc != c.SQLITE_OK) return error.Sqlite;
     }

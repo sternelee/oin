@@ -97,6 +97,27 @@ pub const Registry = struct {
 /// tool output (main thread).
 pub fn start(k: *Kernel, a: Allocator, owner: []const u8, command: []const u8, argv: []const []const u8, cwd: []const u8) tools.Output {
     const r = &k.shells;
+    // Prune older finished shells whose output was already drained so finished
+    // shells don't accumulate unboundedly in long-running daemons.
+    if (r.list.items.len >= max_shells * 2) {
+        var i: usize = 0;
+        while (i < r.list.items.len and r.list.items.len >= max_shells * 2) {
+            const old = r.list.items[i];
+            if (old.done.load(.acquire)) {
+                old.mu.lockUncancelable(k.io);
+                const empty = old.buf.items.len == 0;
+                old.mu.unlock(k.io);
+                if (empty) {
+                    _ = r.list.orderedRemove(i);
+                    old.buf.deinit(k.gpa);
+                    old.arena.deinit();
+                    k.gpa.destroy(old);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
     if (r.running() >= max_shells) return tools.Output.errFmt(a, "too many background shells ({d} running); stop one with bash_kill first", .{max_shells});
     const s = k.gpa.create(Shell) catch return oom;
     s.* = .{ .id = "", .owner = "", .command = "", .started_ns = util.nowNs(k.io), .arena = .init(k.gpa) };
@@ -231,7 +252,12 @@ pub fn output(k: *Kernel, a: Allocator, owner: []const u8, input: json.Value) to
         s.mu.unlock(k.io);
         return oom;
     };
-    s.buf.clearRetainingCapacity();
+    if (s.status != .running or s.buf.capacity > 256 * 1024) {
+        s.buf.deinit(k.gpa);
+        s.buf = .empty;
+    } else {
+        s.buf.clearRetainingCapacity();
+    }
     const dropped = s.dropped;
     s.dropped = 0;
     const status = s.status;

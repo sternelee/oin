@@ -49,6 +49,7 @@ const work_budget: usize = 40_000_000;
 /// Unified diff of `old` -> `new`. Identical inputs give text "" and zero
 /// stats. The caller owns `text` (free with `deinit`).
 pub fn unified(a: Allocator, old: []const u8, new: []const u8, opts: Options) !Unified {
+    if (std.mem.eql(u8, old, new)) return .{ .text = try a.dupe(u8, ""), .stats = .{ .added = 0, .removed = 0 }, .truncated = false };
     var script = try Script.compute(a, old, new);
     defer script.deinit(a);
     const st = script.stats();
@@ -68,6 +69,7 @@ pub fn unified(a: Allocator, old: []const u8, new: []const u8, opts: Options) !U
 
 /// Added/removed line counts of `old` -> `new`, without formatting.
 pub fn stats(a: Allocator, old: []const u8, new: []const u8) !Stats {
+    if (std.mem.eql(u8, old, new)) return .{ .added = 0, .removed = 0 };
     var script = try Script.compute(a, old, new);
     defer script.deinit(a);
     return script.stats();
@@ -95,23 +97,50 @@ const Script = struct {
         errdefer a.free(ins);
         @memset(ins, false);
 
-        // Intern lines so the search compares integers, not strings.
+        // Trim common prefix and suffix lines before interning or sizing Myers buffers.
+        var pre: usize = 0;
+        const min_len = @min(old.len, new.len);
+        while (pre < min_len and std.mem.eql(u8, old[pre], new[pre])) pre += 1;
+        var suf: usize = 0;
+        while (pre + suf < min_len and std.mem.eql(u8, old[old.len - 1 - suf], new[new.len - 1 - suf])) suf += 1;
+
+        const old_mid = old[pre .. old.len - suf];
+        const new_mid = new[pre .. new.len - suf];
+        if (old_mid.len == 0 and new_mid.len == 0) {
+            return .{ .old = old, .new = new, .del = del, .ins = ins };
+        }
+        if (old_mid.len == 0) {
+            @memset(ins[pre .. pre + new_mid.len], true);
+            return .{ .old = old, .new = new, .del = del, .ins = ins };
+        }
+        if (new_mid.len == 0) {
+            @memset(del[pre .. pre + old_mid.len], true);
+            return .{ .old = old, .new = new, .del = del, .ins = ins };
+        }
+
+        // Intern only the changed middle span so localized edits in huge files are O(changed).
         var ids: std.StringHashMapUnmanaged(u32) = .empty;
         defer ids.deinit(a);
-        const old_ids = try a.alloc(u32, old.len);
+        const old_ids = try a.alloc(u32, old_mid.len);
         defer a.free(old_ids);
-        const new_ids = try a.alloc(u32, new.len);
+        const new_ids = try a.alloc(u32, new_mid.len);
         defer a.free(new_ids);
-        for (old, old_ids) |l, *id| id.* = try intern(a, &ids, l);
-        for (new, new_ids) |l, *id| id.* = try intern(a, &ids, l);
+        for (old_mid, old_ids) |l, *id| id.* = try intern(a, &ids, l);
+        for (new_mid, new_ids) |l, *id| id.* = try intern(a, &ids, l);
 
-        var m: Myers = .{ .a = old_ids, .b = new_ids, .del = del, .ins = ins, .budget = work_budget };
-        const max_d = (old.len + new.len + 1) / 2 + 1;
+        var m: Myers = .{
+            .a = old_ids,
+            .b = new_ids,
+            .del = del[pre .. pre + old_mid.len],
+            .ins = ins[pre .. pre + new_mid.len],
+            .budget = work_budget,
+        };
+        const max_d = (old_mid.len + new_mid.len + 1) / 2 + 1;
         m.v1 = try a.alloc(isize, 2 * max_d + 2);
         defer a.free(m.v1);
         m.v2 = try a.alloc(isize, 2 * max_d + 2);
         defer a.free(m.v2);
-        m.diff(0, old.len, 0, new.len);
+        m.diff(0, old_mid.len, 0, new_mid.len);
         return .{ .old = old, .new = new, .del = del, .ins = ins };
     }
 

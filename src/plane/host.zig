@@ -34,6 +34,7 @@ pub const default_fetch_ms = 30_000;
 pub const max_fetch_ms = 120_000;
 /// `oi.llm.complete` output budget when the request names none.
 pub const default_llm_tokens = 4096;
+pub const default_reasoning_llm_tokens = 16_384;
 
 // ---- oi.fetch ------------------------------------------------------------------------
 
@@ -360,7 +361,15 @@ pub fn startLlm(k: *Kernel, a: Allocator, v: json.Value, cont: Cont, cancel_out:
         .cancel = .{ .parent = if (scope) |s| &s.cancel else &k.cancel },
         .cont = cont,
     };
-    const max = json.intOr(v, "max_tokens", default_llm_tokens);
+    const default_max: i64 = if (model.reasoning) default_reasoning_llm_tokens else default_llm_tokens;
+    const max = json.intOr(v, "max_tokens", default_max);
+    const explicit_effort = json.str(v, "effort");
+    const effort: []const u8 = if (explicit_effort.len > 0)
+        explicit_effort
+    else if (model.reasoning)
+        (if (max <= default_llm_tokens) "low" else "medium")
+    else
+        "";
     const req: llm.Request = .{
         .purpose = .plugin,
         .system = json.str(v, "system"),
@@ -368,7 +377,7 @@ pub fn startLlm(k: *Kernel, a: Allocator, v: json.Value, cont: Cont, cancel_out:
         .tools = json.emptyArray(a),
         .max_tokens = @intCast(std.math.clamp(max, 1, 1 << 20)),
         .model = model,
-        .effort = json.str(v, "effort"),
+        .effort = effort,
         .agent = mock_agent,
         .session_id = if (scope) |s| s.sid else "",
         .cancel = &c.cancel,

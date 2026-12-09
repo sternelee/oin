@@ -700,13 +700,15 @@ pub const KeyReader = struct {
 
     fn readPaste(kr: *KeyReader) Key {
         const end = "\x1b[201~";
+        var scan: usize = 0;
         while (true) {
-            if (std.mem.find(u8, kr.buf.items, end)) |i| {
+            if (std.mem.findPos(u8, kr.buf.items, scan, end)) |i| {
                 kr.paste.clearRetainingCapacity();
                 kr.paste.appendSlice(kr.gpa, kr.buf.items[0..i]) catch {};
                 kr.take(i + end.len);
                 return .{ .paste = kr.paste.items };
             }
+            scan = kr.buf.items.len -| (end.len - 1);
             if (kr.fill(-1) == .eof) {
                 kr.paste.clearRetainingCapacity();
                 kr.paste.appendSlice(kr.gpa, kr.buf.items) catch {};

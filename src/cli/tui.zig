@@ -207,6 +207,9 @@ pub const Editor = struct {
             e.gpa.free(copy);
             return;
         };
+        if (e.history.items.len > history_max) {
+            e.gpa.free(e.history.orderedRemove(0));
+        }
         if (e.hist_path.len == 0) return;
         var b: std.ArrayList(u8) = .empty;
         defer b.deinit(e.gpa);
@@ -293,6 +296,8 @@ pub const Editor = struct {
     }
 
     pub fn insertText(e: *Editor, s: []const u8) void {
+        var runes: std.ArrayList(u21) = .empty;
+        defer runes.deinit(e.gpa);
         var after_cr = false;
         var it: scr.Runes = .{ .s = s };
         while (it.next()) |r| {
@@ -304,8 +309,11 @@ pub const Editor = struct {
             after_cr = ch == '\r';
             if (ch == '\r') ch = '\n'; // terminals paste line breaks as \r
             if (ch < 0x20 and ch != '\n' and ch != '\t') continue;
-            e.draft.insert(e.gpa, e.cur, ch) catch break;
-            e.cur += 1;
+            runes.append(e.gpa, ch) catch break;
+        }
+        if (runes.items.len > 0) {
+            e.draft.insertSlice(e.gpa, e.cur, runes.items) catch return;
+            e.cur += runes.items.len;
         }
         e.edited();
     }
@@ -624,10 +632,9 @@ fn mentionMenu(e: *Editor, a: Allocator, start: usize, query: []const u8) Menu {
     const Ranked = struct { i: usize, r: u16 };
     var ranked: std.ArrayList(Ranked) = .empty;
     for (e.files.items, 0..) |f, i| {
-        const lower = std.ascii.allocLowerString(a, f) catch continue;
-        const base = std.fs.path.basenamePosix(std.mem.trimEnd(u8, lower, "/"));
+        const base = std.fs.path.basenamePosix(std.mem.trimEnd(u8, f, "/"));
         const rb = repl.matchRank(base, q);
-        const rf = repl.matchRank(lower, q);
+        const rf = if (rb != null) null else repl.matchRank(f, q);
         if (rb == null and rf == null) continue;
         // basename hits beat path hits; shorter paths break ties
         const score: u16 = @as(u16, if (rb) |x| x else 4 + @as(u16, rf.?)) * 512 + @as(u16, @intCast(@min(f.len, 511)));
@@ -689,6 +696,17 @@ const Entry = struct {
     cache: std.ArrayList([]Cell) = .empty,
     cache_arena: std.heap.ArenaAllocator,
     cache_key: [3]i64 = .{ -1, -1, -1 },
+    /// Incremental streaming state for `.assistant` entries so streaming frames
+    /// only render newly completed lines + the 1 active trailing line (O(N) total).
+    stream_md: ?Md = null,
+    stream_pos: usize = 0,
+    stream_committed: usize = 0,
+    stream_width: i32 = -1,
+    tail_arena: ?std.heap.ArenaAllocator = null,
+    /// Collapsed `.thinking` cache key: total newline count (avoids relayout when
+    /// thinking tokens on line 4+ don't change the 3-line preview or line count).
+    think_nls: usize = 0,
+    think_has_3: bool = false,
 };
 
 const Piece = struct { text: []const u8, hang: i32 };
@@ -791,6 +809,8 @@ pub const Ui = struct {
     detail: bool = false,
     /// Conversation layout of the last frame, for mouse hit tests.
     tr: Tr = .{},
+    /// Set when streamed tokens arrived since the last drawn frame.
+    stream_dirty: bool = false,
     /// The left button went down in the conversation.
     selecting: bool = false,
     /// A selection is shown.
@@ -906,8 +926,24 @@ pub const Ui = struct {
         ui.gpa.free(e.tool_name);
         ui.gpa.free(e.result);
         ui.gpa.free(e.status);
+        if (e.stream_md) |*md| md.deinit();
+        if (e.tail_arena) |*ta| ta.deinit();
         e.cache_arena.deinit();
         ui.gpa.destroy(e);
+    }
+
+    fn releaseStreamState(e: *Entry) void {
+        if (e.stream_md) |*md| {
+            md.deinit();
+            e.stream_md = null;
+        }
+        if (e.tail_arena) |*ta| {
+            ta.deinit();
+            e.tail_arena = null;
+        }
+        e.stream_pos = 0;
+        e.stream_committed = 0;
+        e.stream_width = -1;
     }
 
     fn addText(ui: *Ui, ansi: []const u8, gap: bool) void {
@@ -964,15 +1000,42 @@ pub const Ui = struct {
                 const body = util.replaceAll(a, util.trimSpace(text), "\n", "\n  ") catch text;
                 P.add(&out, a, std.fmt.allocPrint(a, accent ++ bold ++ "› " ++ reset ++ bold ++ "{s}" ++ reset, .{body}) catch "", 2);
             },
-            .assistant => P.add(&out, a, Md.renderAll(a, std.mem.trimStart(u8, text, "\n "), 0) catch text, 0),
+            .assistant => P.add(&out, a, Md.renderAll(a, std.mem.trimStart(u8, text, "\n "), @intCast(@max(ui.cur.w, 0))) catch text, 0),
             .thinking => {
-                var lines: std.ArrayList([]const u8) = .empty;
-                var it = std.mem.splitScalar(u8, util.trimSpace(text), '\n');
-                while (it.next()) |l| lines.append(a, l) catch {};
-                const n = if (ui.detail) lines.items.len else @min(lines.items.len, 3);
-                const body = std.mem.join(a, "\n  ", lines.items[0..n]) catch "";
-                const more = if (n < lines.items.len) std.fmt.allocPrint(a, "\n  … {d} more lines · ctrl+o", .{lines.items.len - n}) catch "" else "";
-                P.add(&out, a, std.fmt.allocPrint(a, "\x1b[2;3m∴ {s}{s}" ++ reset, .{ body, more }) catch "", 2);
+                const trimmed = util.trimSpace(text);
+                if (!ui.detail) {
+                    // Fast collapsed path: scan only the first 3 lines and count the rest with SIMD.
+                    var pos: usize = 0;
+                    var first3: [3][]const u8 = undefined;
+                    var n: usize = 0;
+                    var rest_lines: usize = 0;
+                    while (n < 3) {
+                        if (std.mem.findScalarPos(u8, trimmed, pos, '\n')) |nl| {
+                            first3[n] = trimmed[pos..nl];
+                            n += 1;
+                            pos = nl + 1;
+                        } else {
+                            first3[n] = trimmed[pos..];
+                            n += 1;
+                            pos = trimmed.len;
+                            break;
+                        }
+                    }
+                    if (pos < trimmed.len) {
+                        rest_lines = std.mem.countScalar(u8, trimmed[pos..], '\n') + 1;
+                    } else if (trimmed.len > 0 and n == 3 and trimmed[trimmed.len - 1] == '\n') {
+                        rest_lines = 1;
+                    }
+                    const body = std.mem.join(a, "\n  ", first3[0..n]) catch "";
+                    const more = if (rest_lines > 0) std.fmt.allocPrint(a, "\n  … {d} more lines · ctrl+o", .{rest_lines}) catch "" else "";
+                    P.add(&out, a, std.fmt.allocPrint(a, "\x1b[2;3m∴ {s}{s}" ++ reset, .{ body, more }) catch "", 2);
+                } else {
+                    var lines: std.ArrayList([]const u8) = .empty;
+                    var it = std.mem.splitScalar(u8, trimmed, '\n');
+                    while (it.next()) |l| lines.append(a, l) catch {};
+                    const body = std.mem.join(a, "\n  ", lines.items) catch "";
+                    P.add(&out, a, std.fmt.allocPrint(a, "\x1b[2;3m∴ {s}" ++ reset, .{body}) catch "", 2);
+                }
             },
             .tool => {
                 const dot = switch (e.state) {
@@ -1013,20 +1076,120 @@ pub const Ui = struct {
 
     fn entryRows(ui: *Ui, e: *Entry, width: i32) []const []Cell {
         const key = [3]i64{ width, e.version, @intFromBool(ui.detail) };
-        if (std.mem.eql(i64, &e.cache_key, &key) and e.cache.items.len > 0) return e.cache.items;
+        if (std.mem.eql(i64, &e.cache_key, &key) and e.cache.items.len > 0) return visibleRows(e.cache.items);
+
+        // Fast-path collapsed `.thinking`: if already past 3 lines and total newline
+        // count didn't change, the rendered 3-line preview is byte-identical.
+        if (e.kind == .thinking and !ui.detail and e.cache.items.len > 0 and
+            e.cache_key[0] == width and e.cache_key[2] == 0 and e.think_has_3)
+        {
+            const trimmed = util.trimSpace(e.text.items);
+            const nls = std.mem.countScalar(u8, trimmed, '\n');
+            if (nls == e.think_nls) {
+                e.cache_key = key;
+                return e.cache.items;
+            }
+        }
+
+        // Incremental O(N) streaming path for active `.assistant` entries.
+        if (e.kind == .assistant and ui.open == e) {
+            return ui.entryRowsStreaming(e, width, key);
+        }
+
+        // If this entry just finished streaming at the same width, commit its final
+        // trailing line into `cache_arena` and release streaming state in O(1).
+        if (e.kind == .assistant and e.stream_md != null and e.stream_width == width) {
+            const trimmed = std.mem.trimStart(u8, e.text.items, "\n ");
+            e.cache.shrinkRetainingCapacity(e.stream_committed);
+            if (e.stream_pos <= trimmed.len) {
+                const a = e.cache_arena.allocator();
+                const md = &e.stream_md.?;
+                const res = md.feedCompleteLines(trimmed[e.stream_pos..]);
+                if (res.ansi.len > 0) scr.layoutAnsi(a, &e.cache, res.ansi, width, 0, .{}) catch {};
+                const tail = trimmed[e.stream_pos + res.consumed ..];
+                if (tail.len > 0) {
+                    const tail_ansi = md.renderTrailingLine(ui.scratch(), tail) catch tail;
+                    if (tail_ansi.len > 0) scr.layoutAnsi(a, &e.cache, tail_ansi, width, 0, .{}) catch {};
+                }
+            }
+            releaseStreamState(e);
+            const vis = visibleRows(e.cache.items);
+            e.cache.shrinkRetainingCapacity(vis.len);
+            e.cache_key = key;
+            return e.cache.items;
+        }
+        if (e.stream_md != null) releaseStreamState(e);
+
         _ = e.cache_arena.reset(.retain_capacity);
         e.cache = .empty;
         const a = e.cache_arena.allocator();
         for (ui.entryPieces(ui.scratch(), e)) |p| scr.layoutAnsi(a, &e.cache, p.text, width, p.hang, .{}) catch {};
-        const blank = struct {
-            fn blank(r: []const Cell) bool {
-                for (r) |c| if (c.r != ' ' and c.r != 0) return false;
-                return true;
-            }
-        }.blank;
-        while (e.cache.items.len > 1 and blank(e.cache.items[e.cache.items.len - 1])) _ = e.cache.pop();
+        const vis = visibleRows(e.cache.items);
+        e.cache.shrinkRetainingCapacity(vis.len);
+        if (e.kind == .thinking and !ui.detail) {
+            const trimmed = util.trimSpace(e.text.items);
+            e.think_nls = std.mem.countScalar(u8, trimmed, '\n');
+            e.think_has_3 = e.think_nls >= 3;
+        } else {
+            e.think_has_3 = false;
+        }
         e.cache_key = key;
         return e.cache.items;
+    }
+
+    fn visibleRows(rows: []const []Cell) []const []Cell {
+        var len = rows.len;
+        while (len > 1) {
+            const r = rows[len - 1];
+            var is_blank = true;
+            for (r) |c| if (c.r != ' ' and c.r != 0) {
+                is_blank = false;
+                break;
+            };
+            if (!is_blank) break;
+            len -= 1;
+        }
+        return rows[0..len];
+    }
+
+    /// Incremental O(N) Markdown + ANSI layout for the actively streaming `.assistant` entry.
+    fn entryRowsStreaming(ui: *Ui, e: *Entry, width: i32, key: [3]i64) []const []Cell {
+        const md_w: usize = @intCast(@max(ui.cur.w, 0));
+        if (e.stream_md == null or e.stream_width != width) {
+            releaseStreamState(e);
+            _ = e.cache_arena.reset(.retain_capacity);
+            e.cache = .empty;
+            e.stream_md = .{ .gpa = ui.gpa, .width = md_w };
+            e.tail_arena = .init(ui.gpa);
+            e.stream_width = width;
+        }
+        const trimmed = std.mem.trimStart(u8, e.text.items, "\n ");
+        e.cache.shrinkRetainingCapacity(e.stream_committed);
+        const a = e.cache_arena.allocator();
+        const md = &e.stream_md.?;
+        md.width = md_w;
+
+        if (e.stream_pos < trimmed.len) {
+            const res = md.feedCompleteLines(trimmed[e.stream_pos..]);
+            if (res.consumed > 0) {
+                if (res.ansi.len > 0) scr.layoutAnsi(a, &e.cache, res.ansi, width, 0, .{}) catch {};
+                e.stream_pos += res.consumed;
+                e.stream_committed = e.cache.items.len;
+            }
+        }
+        if (e.stream_pos < trimmed.len) {
+            const ta = &e.tail_arena.?;
+            _ = ta.reset(.{ .retain_with_limit = 32 * 1024 });
+            const tail = trimmed[e.stream_pos..];
+            const tail_ansi = md.renderTrailingLine(ui.scratch(), tail) catch tail;
+            if (tail_ansi.len > 0) {
+                var tail_rows: std.ArrayList([]Cell) = .empty;
+                scr.layoutAnsi(ta.allocator(), &tail_rows, tail_ansi, width, 0, .{}) catch {};
+                e.cache.appendSlice(a, tail_rows.items) catch {};
+            }
+        }
+        e.cache_key = key;
+        return visibleRows(e.cache.items);
     }
 
     fn setTitle(ui: *Ui, t: []const u8) void {
@@ -1119,6 +1282,11 @@ pub const Ui = struct {
                     ui.open = ui.entryNew(kind, true);
                 }
                 ui.entryAdd(ui.open.?, text);
+                ui.stream_dirty = true;
+                // While pumping a turn, Kernel.pump invokes `tick_hook` right
+                // after draining the entire completion batch — avoid redundant
+                // per-token key-poll syscalls inside `sink`.
+                if (ui.in_kernel) return;
             },
             .tool_call => ui.addTool(u.tool_id, u.tool_name, u.text),
             .tool_result => if (ui.findTool(u.tool_id)) |e| ui.setResult(e, u.text, u.is_error),
@@ -1142,7 +1310,7 @@ pub const Ui = struct {
         ui.in_tick = true;
         defer {
             ui.in_tick = false;
-            _ = ui.tick_arena.reset(.retain_capacity);
+            _ = ui.tick_arena.reset(.{ .retain_with_limit = 256 * 1024 });
         }
         var got = false;
         while (true) {
@@ -1151,7 +1319,7 @@ pub const Ui = struct {
             ui.onKey(key);
             got = true;
         }
-        if (got or ui.now() - ui.last_draw >= 33) ui.frame();
+        if (got or (ui.stream_dirty and ui.now() - ui.last_draw >= 33) or ui.now() - ui.last_draw >= 80) ui.frame();
     }
 
     /// The Asker: queue the request; the head of the queue is on screen and
@@ -1222,8 +1390,9 @@ pub const Ui = struct {
         ui.out_part.appendSlice(ui.gpa, c.buf.items) catch {};
         c.buf.clearRetainingCapacity();
         c.mu.unlock(ui.io);
-        while (std.mem.findScalar(u8, ui.out_part.items, '\n')) |i| {
-            const line = ui.out_part.items[0..i];
+        var pos: usize = 0;
+        while (std.mem.findScalarPos(u8, ui.out_part.items, pos, '\n')) |i| {
+            const line = ui.out_part.items[pos..i];
             const n = ui.entries.items.len;
             var e = ui.out_entry;
             if (e == null or n == 0 or ui.entries.items[n - 1] != e.?) {
@@ -1233,7 +1402,12 @@ pub const Ui = struct {
                 ui.open = null;
             } else ui.entryAdd(e.?, "\n");
             ui.entryAdd(e.?, line);
-            ui.out_part.replaceRangeAssumeCapacity(0, i + 1, &.{});
+            pos = i + 1;
+        }
+        if (pos > 0) {
+            const rem = ui.out_part.items.len - pos;
+            if (rem > 0) std.mem.copyForwards(u8, ui.out_part.items[0..rem], ui.out_part.items[pos..]);
+            ui.out_part.shrinkRetainingCapacity(rem);
         }
     }
 
@@ -1337,7 +1511,9 @@ pub const Ui = struct {
 
     /// Ctrl+V: attaches the clipboard's image to the draft.
     fn pasteImage(ui: *Ui) void {
-        const bytes = clipboard.readImage(ui.scratch(), ui.io, ui.k.env) orelse {
+        var tmp: std.heap.ArenaAllocator = .init(ui.gpa);
+        defer tmp.deinit();
+        const bytes = clipboard.readImage(tmp.allocator(), ui.io, ui.k.env) orelse {
             ui.setHint("no image on the clipboard");
             return;
         };
@@ -1345,7 +1521,9 @@ pub const Ui = struct {
     }
 
     fn attachPath(ui: *Ui, path: []const u8) void {
-        const a = ui.scratch();
+        var tmp: std.heap.ArenaAllocator = .init(ui.gpa);
+        defer tmp.deinit();
+        const a = tmp.allocator();
         const st = std.Io.Dir.cwd().statFile(ui.io, path, .{}) catch {
             ui.setHint("cannot read that file");
             return;
@@ -2021,6 +2199,7 @@ pub const Ui = struct {
     }
 
     fn frame(ui: *Ui) void {
+        ui.stream_dirty = false;
         ui.drainOutput();
         ui.reportStatus();
         ui.reportResume(false);
@@ -2044,7 +2223,7 @@ pub const Ui = struct {
         defer {
             var aw: Io.Writer.Allocating = .init(ui.scratch());
             scr.flush(&ui.cur, &ui.prev, ui.cursor, &aw.writer);
-            term.write(ui.tty, aw.written());
+            if (aw.written().len > 0) term.write(ui.tty, aw.written());
             ui.last_draw = ui.now();
         }
         const b = &ui.cur;
@@ -2131,7 +2310,7 @@ pub const Ui = struct {
         ui.cursor = .{ .x = 4 + lay.ccol, .y = box_y + 1 + crow - vs };
 
         // pop-ups above the input box
-        var menu = Menu.build(&ui.ed, ui.s, a, ui.in_kernel);
+        var menu: Menu = if (ui.in_kernel and ui.ed.draft.items.len == 0) .{} else Menu.build(&ui.ed, ui.s, a, ui.in_kernel);
         var right: []const u8 = "";
         if (ui.asking) {
             ui.drawApproval(box_y);
@@ -2690,8 +2869,10 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
     ui.screenEnter();
     if (s.sid.len > 0) ui.loadTranscript();
 
+    var need_frame = true;
+    var was_armed = false;
     while (!ui.quit) {
-        _ = ui.loop_arena.reset(.retain_capacity);
+        _ = ui.loop_arena.reset(.{ .retain_with_limit = 256 * 1024 });
         // a turn the kernel started on its own (a background agent's report)
         // holds the session: queued prompts wait for it
         const session_busy = ui.s.sid.len > 0 and k.scopeOf(ui.s.sid) != null;
@@ -2699,21 +2880,43 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
             const text = ui.queue.orderedRemove(0);
             defer gpa.free(text);
             ui.runTurn(text);
+            need_frame = true;
             continue;
         }
-        ui.frame();
+        const sz_now = term.size();
+        const resized = @as(i32, @intCast(sz_now.cols)) != ui.cur.w or @as(i32, @intCast(sz_now.rows)) != ui.cur.h or ui.redraw;
+        const has_captured = if (ui.captured) |c| blk: {
+            c.mu.lockUncancelable(ui.io);
+            const has = c.buf.items.len > 0;
+            c.mu.unlock(ui.io);
+            break :blk has;
+        } else false;
+        const any_armed = armed(ui.io, ui.ed.ctrl_c_at, 2000) or armed(ui.io, ui.ed.esc_at, 1000) or armed(ui.io, ui.hint_at, 3000) or armed(ui.io, ui.toast_at, 2000);
+        const bg_active = k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.asks.items.len > 0 or ui.s.mcp_state == .fetching or ui.s.login_pending != null or k.catalog_refreshing;
+        if (need_frame or resized or has_captured or any_armed or was_armed or bg_active) {
+            ui.frame();
+            need_frame = false;
+        }
+        was_armed = any_armed;
         var timeout: i32 = 250;
-        if (armed(ui.io, ui.ed.ctrl_c_at, 2000) or armed(ui.io, ui.ed.esc_at, 1000) or armed(ui.io, ui.hint_at, 3000) or armed(ui.io, ui.toast_at, 2000)) timeout = 100;
-        // background agents keep running while the prompt is idle
-        if (k.runningTurns() > 0 or k.agents.children.items.len > 0 or k.agents.swarmActive() or k.asks.items.len > 0 or ui.s.mcp_state == .fetching or ui.s.login_pending != null or k.catalog_refreshing) {
+        if (any_armed) timeout = 100;
+        // background agents (and swarm workers) keep running while the prompt is idle
+        if (bg_active or k.agents.swarmActive()) {
             k.pumpFor(20);
             timeout = 30;
         } else if (k.timerDueIn()) |ms| {
             // plugin timers fire while the prompt is idle
-            if (ms == 0) k.pumpFor(0);
+            if (ms == 0) {
+                k.pumpFor(0);
+                need_frame = true;
+            }
             timeout = @min(timeout, @as(i32, @intCast(@max(@min(ms, timeout), 10))));
         }
-        ui.onKey(ui.keys.next(timeout));
+        const key = ui.keys.next(timeout);
+        if (key != .none) {
+            ui.onKey(key);
+            need_frame = true;
+        }
     }
 
     k.tick_hook = null;
@@ -2763,8 +2966,8 @@ pub fn askRaw(gpa: Allocator, k: *Kernel, tty: term.Tty, tool: []const u8, summa
     var kr: term.KeyReader = .{ .tty = tty, .gpa = gpa };
     defer kr.deinit();
     while (true) {
-        var line: Io.Writer.Allocating = .init(a);
-        const lw = &line.writer;
+        var line_buf: [1024]u8 = undefined;
+        var lw: Io.Writer = .fixed(&line_buf);
         lw.writeAll("\r\x1b[K  ") catch {};
         for (labels, 0..) |l, i| {
             if (i == sel) {
@@ -2772,7 +2975,7 @@ pub fn askRaw(gpa: Allocator, k: *Kernel, tty: term.Tty, tool: []const u8, summa
             } else lw.print(dim ++ "  {d} {s}" ++ reset ++ "   ", .{ i + 1, l }) catch {};
         }
         lw.writeAll(dim ++ "enter confirm · esc deny" ++ reset) catch {};
-        term.write(tty, line.written());
+        term.write(tty, lw.buffered());
         var pick: ?usize = null;
         switch (kr.next(-1)) {
             .rune => |r| switch (r) {

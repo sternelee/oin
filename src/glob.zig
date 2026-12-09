@@ -603,10 +603,14 @@ pub const Walker = struct {
             return;
         };
         var entries: std.ArrayList(DirEntry) = .empty;
+        var has_gitignore = false;
         {
             defer dir.close(w.io);
             var it = dir.iterate();
             while (it.next(w.io) catch null) |e| {
+                if (std.mem.eql(u8, e.name, ".gitignore")) has_gitignore = true;
+                if (std.mem.eql(u8, e.name, ".git")) continue;
+                if (!w.opts.hidden and e.name.len > 0 and e.name[0] == '.') continue;
                 try entries.append(aa, .{ .name = try aa.dupe(u8, e.name), .kind = e.kind });
             }
         }
@@ -617,7 +621,7 @@ pub const Walker = struct {
         }.lt);
 
         var pushed = false;
-        if (w.opts.respect_gitignore) {
+        if (w.opts.respect_gitignore and has_gitignore) {
             const gi = try fs_path.join(aa, &.{ abs, ".gitignore" });
             if (Io.Dir.cwd().readFileAlloc(w.io, gi, aa, .limited(1 << 20))) |text| {
                 const base = try aa.dupe(u8, try w.ignoreKey(rel));
