@@ -15,14 +15,36 @@ pub const SessionInfo = struct {
     title: []const u8,
     cwd: []const u8,
     events: i64 = 0,
+    created_ns: i64 = 0,
     running: bool = false,
+};
+
+pub const ProjectInfo = struct {
+    path: []const u8,
+    name: []const u8,
+    sessions: i64 = 0,
+    last_ns: i64 = 0,
 };
 
 pub const ModelInfo = struct {
     id: []const u8,
     name: []const u8,
     provider: []const u8,
+    /// The provider's id (`anthropic`, `openai`, `codex`, …).
+    provider_id: []const u8 = "",
     connected: bool = false,
+    /// Levels the model accepts (`[]` = it does not reason).
+    efforts: []const []const u8 = &.{},
+    /// Whether the catalog reported `efforts` at all (or `null` = any).
+    reports_efforts: bool = false,
+    fast: bool = false,
+};
+
+/// An image staged in the composer, ready to send as base64.
+pub const Attachment = struct {
+    name: []const u8,
+    media_type: []const u8,
+    data: []const u8,
 };
 
 pub const CommandInfo = struct {
@@ -48,7 +70,12 @@ pub const NoteTone = enum { info, failure, success };
 
 pub const User = struct {
     text: []const u8,
+    images: usize = 0,
     steer: bool = false,
+    /// The stored user event, once the turn started.
+    event_id: []const u8 = "",
+    /// The event before it: rewinding there takes this message back.
+    parent_id: []const u8 = "",
 };
 
 /// A prompt typed while a turn was running. It goes out once the session
@@ -56,6 +83,17 @@ pub const User = struct {
 pub const QueuedPrompt = struct {
     text: []const u8,
     model: []const u8,
+    images: []const Attachment = &.{},
+};
+
+/// What is sent with a prompt: the text, the model and effort chosen for
+/// it, and the images staged in the composer.
+pub const PromptSend = struct {
+    text: []const u8,
+    model: []const u8,
+    effort: []const u8,
+    fast: bool,
+    images: []client_mod.ImagePayload,
 };
 
 pub const Assistant = struct {
@@ -72,11 +110,18 @@ pub const Tool = struct {
     id: []const u8,
     name: []const u8,
     preview: []const u8,
+    /// The call's input, as the web client shows it: a command, a path with
+    /// its content, a diff for an edit, or the JSON otherwise.
+    input_label: []const u8 = "",
+    input_text: []const u8 = "",
+    input_diff: bool = false,
     output: std.ArrayList(u8) = .empty,
     activity: []const u8 = "",
     done: bool = false,
     is_error: bool = false,
     expanded: bool = false,
+    /// A sub-agent's session.
+    child: []const u8 = "",
 };
 
 pub const Note = struct {
@@ -89,6 +134,15 @@ pub const Turn = struct {
     tokens_in: i64 = 0,
     tokens_out: i64 = 0,
     cost: f64 = 0,
+};
+
+/// The message a user is rewinding from, and whether to restore the files
+/// oi wrote since (the web client's Rewind dialog).
+pub const RewindTarget = struct {
+    event_id: []const u8,
+    parent_id: []const u8,
+    text: []const u8,
+    files: bool = true,
 };
 
 /// A `/swarm` session: a temporary parallel conversation in the same
@@ -146,6 +200,21 @@ pub const Current = struct {
     running: bool = false,
     loading: bool = false,
     loaded: bool = false,
+    /// The session's own error, from a failed load or a lost prompt.
+    error_text: []const u8 = "",
+};
+
+/// A provider in the model picker's rail.
+pub const Provider = struct {
+    id: []const u8,
+    name: []const u8,
+    connected: bool = false,
+};
+
+/// A row of the model picker's rail: a provider, or the favorites.
+pub const ModelTab = union(enum) {
+    favorites,
+    provider: []const u8,
 };
 
 pub const App = struct {
@@ -159,15 +228,26 @@ pub const App = struct {
     demo: bool = false,
     connection: Connection = .connecting,
     creating: bool = false,
+    /// On the home page's new-session draft: no session exists yet until
+    /// the first prompt is sent (as the web client's `/`).
+    drafting: bool = false,
     /// The cwd the in-flight POST /session was asked for. The reply only
     /// carries the id, and `current` is reset before it lands.
     creating_cwd: []const u8 = "",
     pending_text: []const u8 = "",
     error_text: []const u8 = "",
     sessions: []SessionInfo = &.{},
+    projects: []ProjectInfo = &.{},
+    /// Where a session starts when no project is given (`/project`'s
+    /// default), and the user's home directory.
+    default_cwd: []const u8 = "",
+    home_dir: []const u8 = "",
     models: []ModelInfo = &.{},
     commands: []CommandInfo = &.{},
     default_model: []const u8 = "",
+    /// The configured defaults `/models` answers with.
+    default_effort: []const u8 = "",
+    default_fast: bool = false,
     permissions: []Permission = &.{},
     current: Current = .{},
     /// Swarm sessions of `current`, newest last. Kept beside `items` so a
@@ -191,6 +271,31 @@ pub const App = struct {
     swarm_view_parent_title: []const u8 = "",
     swarm_view_label: []const u8 = "",
     chosen_model: []const u8 = "",
+    /// Effort and speed chosen for the next prompt ("": the configured
+    /// default), and the favorites kept across sessions.
+    chosen_effort: []const u8 = "",
+    chosen_fast: bool = false,
+    favorites: std.ArrayList([]const u8) = .empty,
+    /// Images staged in the composer until the prompt is sent.
+    attachments: std.ArrayList(Attachment) = .empty,
+    /// The composer's menu: none, the commands after `/`, or the model picker.
+    model_tab: ModelTab = .favorites,
+    /// Whether a prompt's attachments are shown above the text.
+    show_attachments: bool = true,
+    /// The project the next new session starts in (the home page's picker).
+    chosen_project: []const u8 = "",
+    show_project_menu: bool = false,
+    project_query: ui.TextBuffer = .{},
+    /// Collapsed projects in the sidebar, by path.
+    collapsed: std.ArrayList([]const u8) = .empty,
+    /// Rewind: the message to edit from, and the dialog's state.
+    rewind_target: ?RewindTarget = null,
+    rewind_in_flight: bool = false,
+    /// The message menu's row, while it is open.
+    message_menu: ?usize = null,
+    message_menu_rect: ui.Rect = .{},
+    /// The session menu (export, reload) is open.
+    session_menu: bool = false,
     composer: ui.TextBuffer = .{},
     search: ui.TextBuffer = .{},
     model_search: ui.TextBuffer = .{},
@@ -207,8 +312,12 @@ pub const App = struct {
     /// only flushes the queue when no history load is about to land.
     pending_session_loads: usize = 0,
     composer_focused: bool = false,
+    composer_caret: usize = 0,
     composer_x: f32 = 0,
     composer_y: f32 = 0,
+    /// Where the home hero's project button sits, so its menu opens below
+    /// and centered on it.
+    project_btn_rect: ui.Rect = .{},
     slash_index: usize = 0,
     slash_dismissed: bool = false,
     slash_text_len: usize = 0,
@@ -220,12 +329,14 @@ pub const App = struct {
 
     app_arena: std.heap.ArenaAllocator,
     sessions_arena: std.heap.ArenaAllocator,
+    projects_arena: std.heap.ArenaAllocator,
     models_arena: std.heap.ArenaAllocator,
     commands_arena: std.heap.ArenaAllocator,
     session_arena: std.heap.ArenaAllocator,
     perm_arena: std.heap.ArenaAllocator,
     swarm_arena: std.heap.ArenaAllocator,
     sidebar_swarm_arena: std.heap.ArenaAllocator,
+    attach_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: Allocator, io: Io, project_dir: []const u8, version: []const u8, demo: bool) !*App {
         const self = try gpa.create(App);
@@ -239,12 +350,14 @@ pub const App = struct {
             .demo = demo,
             .app_arena = .init(gpa),
             .sessions_arena = .init(gpa),
+            .projects_arena = .init(gpa),
             .models_arena = .init(gpa),
             .commands_arena = .init(gpa),
             .session_arena = .init(gpa),
             .perm_arena = .init(gpa),
             .swarm_arena = .init(gpa),
             .sidebar_swarm_arena = .init(gpa),
+            .attach_arena = .init(gpa),
         };
         self.version = try self.appA().dupe(u8, version);
         if (demo) {
@@ -258,6 +371,7 @@ pub const App = struct {
         self.composer.deinit();
         self.search.deinit();
         self.model_search.deinit();
+        self.project_query.deinit();
         self.queued.deinit(self.gpa);
         for (self.pending_swarms.items) |t| self.gpa.free(t);
         self.pending_swarms.deinit(self.gpa);
@@ -266,14 +380,21 @@ pub const App = struct {
             self.gpa.free(s.raw);
         }
         self.swarm_outbox.deinit(self.gpa);
+        for (self.favorites.items) |f| self.gpa.free(f);
+        self.favorites.deinit(self.gpa);
+        for (self.collapsed.items) |p| self.gpa.free(p);
+        self.collapsed.deinit(self.gpa);
+        self.attachments.deinit(self.gpa);
         self.app_arena.deinit();
         self.sessions_arena.deinit();
+        self.projects_arena.deinit();
         self.models_arena.deinit();
         self.commands_arena.deinit();
         self.session_arena.deinit();
         self.perm_arena.deinit();
         self.swarm_arena.deinit();
         self.sidebar_swarm_arena.deinit();
+        self.attach_arena.deinit();
         self.gpa.free(self.project_dir);
         self.gpa.destroy(self);
     }
@@ -296,6 +417,11 @@ pub const App = struct {
         self.sessions_arena = .init(self.gpa);
         self.sessions = &.{};
     }
+    fn resetProjects(self: *App) void {
+        self.projects_arena.deinit();
+        self.projects_arena = .init(self.gpa);
+        self.projects = &.{};
+    }
     fn resetModels(self: *App) void {
         self.models_arena.deinit();
         self.models_arena = .init(self.gpa);
@@ -315,6 +441,23 @@ pub const App = struct {
         self.session_arena.deinit();
         self.session_arena = .init(self.gpa);
         self.current = .{};
+    }
+
+    /// Drops staged composer images and reclaims their arena once no queued
+    /// or in-flight prompt still references their bytes.
+    fn resetAttachments(self: *App) void {
+        self.attachments.clearRetainingCapacity();
+        if (self.queued.items.len == 0 and self.in_flight == null) {
+            self.attach_arena.deinit();
+            self.attach_arena = .init(self.gpa);
+        }
+    }
+
+    fn reclaimAttachments(self: *App) void {
+        if (self.attachments.items.len == 0 and self.queued.items.len == 0 and self.in_flight == null) {
+            self.attach_arena.deinit();
+            self.attach_arena = .init(self.gpa);
+        }
     }
     fn resetSwarms(self: *App) void {
         self.swarm_arena.deinit();
@@ -338,6 +481,7 @@ pub const App = struct {
     pub fn refresh(self: *App) void {
         const c = self.client orelse return;
         c.send(.sessions);
+        c.send(.projects);
         c.send(.models);
         c.send(.commands);
         c.send(.permissions);
@@ -345,29 +489,164 @@ pub const App = struct {
     }
 
     pub fn newChat(self: *App) void {
+        self.startDraft("");
+    }
+
+    /// Opens the home page's draft for `cwd` ("": keep the picked or
+    /// current project). The session itself is created on the first send.
+    pub fn startDraft(self: *App, cwd: []const u8) void {
+        if (cwd.len > 0) self.chosen_project = self.dupApp(cwd);
         if (self.demo) {
             self.leaveSwarmView();
             self.seedDemo() catch {};
             return;
         }
+        self.leaveSwarmView();
+        self.closeMenus();
+        self.clearQueue();
+        self.clearError();
+        self.resetAttachments();
+        self.resetSession();
+        self.resetSwarms();
+        self.creating = false;
+        self.drafting = true;
+        self.chosen_model = "";
+        self.chosen_effort = "";
+        self.chosen_fast = false;
+        self.setWindowTitle();
+        self.composer.focus();
+    }
+
+    /// Actually asks oi serve for a session in `cwd` (used by the first
+    /// prompt of a draft).
+    pub fn createSessionNow(self: *App, cwd: []const u8) void {
+        if (self.demo) return;
         const c = self.client orelse return;
         if (self.creating) return;
         self.leaveSwarmView();
+        self.closeMenus();
         self.creating = true;
-        self.creating_cwd = self.dupApp(self.projectCwd());
+        self.drafting = false;
+        self.creating_cwd = self.dupApp(cwd);
         self.clearError();
         self.clearQueue();
-        c.send(.{ .create = self.projectCwd() });
+        c.send(.{ .create = self.creating_cwd });
     }
 
-    fn projectCwd(self: *App) []const u8 {
+    fn projectCwd(self: *const App) []const u8 {
+        if (self.chosen_project.len > 0) return self.chosen_project;
+        if (self.default_cwd.len > 0 and self.current.id.len == 0 and !self.viewingSwarm()) return self.default_cwd;
         if (self.current.cwd.len > 0) return self.current.cwd;
         return self.project_dir;
+    }
+
+    /// The project a new session starts in, for the home page's title and
+    /// picker.
+    pub fn homeProject(self: *const App) []const u8 {
+        return self.projectCwd();
+    }
+
+    pub fn chooseProject(self: *App, path: []const u8) void {
+        self.chosen_project = self.dupApp(path);
+        self.show_project_menu = false;
+        self.composer.focus();
+    }
+
+    pub fn toggleProjectMenu(self: *App) void {
+        self.show_project_menu = !self.show_project_menu;
+        if (self.show_project_menu) {
+            self.project_query.clear();
+            self.project_query.focus();
+        }
+    }
+
+    pub fn projectMatches(self: *App, path: []const u8, name: []const u8) bool {
+        const q = std.mem.trim(u8, self.project_query.text(), " \t\r\n");
+        return containsIgnoreCase(name, q) or containsIgnoreCase(path, q);
+    }
+
+    pub fn addProject(self: *App, path: []const u8) void {
+        if (self.client) |c| c.send(.{ .add_project = path });
+    }
+
+    pub fn removeProject(self: *App, path: []const u8) void {
+        if (self.client) |c| c.send(.{ .remove_project = path });
+    }
+
+    /// Whether a project's sessions are folded away in the sidebar.
+    pub fn projectCollapsed(self: *const App, path: []const u8) bool {
+        for (self.collapsed.items) |p| if (std.mem.eql(u8, p, path)) return true;
+        return false;
+    }
+
+    pub fn setProjectOpen(self: *App, path: []const u8, open: bool) void {
+        var i: usize = 0;
+        while (i < self.collapsed.items.len) {
+            if (std.mem.eql(u8, self.collapsed.items[i], path)) {
+                if (open) {
+                    self.gpa.free(self.collapsed.orderedRemove(i));
+                    continue;
+                }
+                return;
+            }
+            i += 1;
+        }
+        if (!open) {
+            const copy = self.gpa.dupe(u8, path) catch return;
+            self.collapsed.append(self.gpa, copy) catch self.gpa.free(copy);
+        }
+    }
+
+    /// Whether any of `session_ids` has an approval waiting.
+    pub fn needsApproval(self: *const App, session_id: []const u8) bool {
+        for (self.permissions) |*p| {
+            if (std.mem.eql(u8, p.root_id, session_id)) return true;
+        }
+        return false;
+    }
+
+    /// Whether a project (its sessions or their sub-agents) waits on an approval.
+    pub fn projectNeedsApproval(self: *const App, path: []const u8) bool {
+        for (self.permissions) |*p| {
+            for (self.sessions) |s| {
+                if (!std.mem.eql(u8, s.cwd, path)) continue;
+                if (std.mem.eql(u8, p.root_id, s.id)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Ends the open menus (model picker, slash menu, message menu) so a
+    /// click elsewhere or a session switch starts clean.
+    pub fn closeMenus(self: *App) void {
+        self.show_models = false;
+        self.show_project_menu = false;
+        self.session_menu = false;
+        self.message_menu = null;
+        self.dismissSlash();
+        self.rewind_target = null;
+    }
+
+    /// Re-fetches the current conversation from oi serve (the session
+    /// menu's Reload, as the web client's `loadSession`).
+    pub fn reloadSession(self: *App) void {
+        if (self.demo or self.current.id.len == 0 or self.viewingSwarm()) {
+            self.session_menu = false;
+            return;
+        }
+        const c = self.client orelse return;
+        self.session_menu = false;
+        self.requestSwarms();
+        self.requestSession(self.current.id);
+        c.send(.sessions);
     }
 
     pub fn selectSession(self: *App, id: []const u8) void {
         if (self.demo) return;
         if (self.client == null) return;
+        self.leaveSwarmView();
+        self.creating = false;
+        self.drafting = false;
         self.leaveSwarmView();
         if (self.current.id.len > 0 and std.mem.eql(u8, self.current.id, id) and self.current.loaded) return;
         var title: []const u8 = "";
@@ -379,7 +658,9 @@ pub const App = struct {
                 break;
             }
         }
+        self.closeMenus();
         self.clearQueue();
+        self.resetAttachments();
         self.resetSession();
         self.resetSwarms();
         self.current.id = self.dupSession(id);
@@ -388,14 +669,203 @@ pub const App = struct {
         self.current.loading = true;
         self.current.loaded = false;
         self.chosen_model = "";
+        self.chosen_effort = "";
+        self.chosen_fast = false;
         self.setWindowTitle();
         self.requestSwarms();
         self.requestSession(id);
     }
 
+    /// The text of the draft, trimmed.
+    pub fn draft(self: *const App) []const u8 {
+        return std.mem.trim(u8, self.composer.text(), " \t\r\n");
+    }
+
+    /// A prompt can go out: the session is free and there is something to send.
+    pub fn canSend(self: *const App) bool {
+        if (self.creating or self.current.loading or self.viewingSwarm()) return false;
+        if (self.in_flight != null) return false;
+        return self.draft().len > 0 or self.attachments.items.len > 0;
+    }
+
+    /// An image staged in the composer. `bytes` are the encoded (base64)
+    /// bytes, kept by the app.
+    pub fn attachEncoded(self: *App, name: []const u8, media_type: []const u8, encoded: []const u8) void {
+        if (self.attachments.items.len >= 8) {
+            self.setError("At most 8 images can go with a prompt.");
+            return;
+        }
+        const a = self.attach_arena.allocator();
+        const data = a.dupe(u8, encoded) catch return;
+        const copy_name = a.dupe(u8, name) catch return;
+        const copy_type = a.dupe(u8, media_type) catch return;
+        self.attachments.append(self.gpa, .{ .name = copy_name, .media_type = copy_type, .data = data }) catch {
+            self.setError("The image could not be attached.");
+        };
+    }
+
+    /// Stages an image file from this computer (the web client's "From this
+    /// device…"): PNG, JPEG, GIF or WebP, at most 5 MB.
+    pub fn attachImageBytes(self: *App, name: []const u8, media_type: []const u8, bytes: []const u8) void {
+        if (bytes.len > 5 * 1024 * 1024) {
+            self.setError("Images are at most 5 MB each.");
+            return;
+        }
+        const a = self.attach_arena.allocator();
+        const enc = std.base64.standard.Encoder;
+        const out = a.alloc(u8, enc.calcSize(bytes.len)) catch return;
+        _ = enc.encode(out, bytes);
+        self.attachEncoded(name, media_type, out);
+    }
+
+    /// Stages an image file chosen on this computer.
+    pub fn attachFile(self: *App, path: []const u8) void {
+        const media_type: []const u8 = blk: {
+            const ext = std.fs.path.extension(path);
+            if (std.ascii.eqlIgnoreCase(ext, ".png")) break :blk "image/png";
+            if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) break :blk "image/jpeg";
+            if (std.ascii.eqlIgnoreCase(ext, ".gif")) break :blk "image/gif";
+            if (std.ascii.eqlIgnoreCase(ext, ".webp")) break :blk "image/webp";
+            break :blk "";
+        };
+        if (media_type.len == 0) {
+            self.setError("Attach a PNG, JPEG, GIF or WebP image.");
+            return;
+        }
+        const file = std.Io.Dir.cwd().openFile(self.io, path, .{}) catch {
+            self.setError("The image could not be read.");
+            return;
+        };
+        defer file.close(self.io);
+        const stat = file.stat(self.io) catch {
+            self.setError("The image could not be read.");
+            return;
+        };
+        if (stat.size > 5 * 1024 * 1024) {
+            self.setError("Images are at most 5 MB each.");
+            return;
+        }
+        const bytes = self.gpa.alloc(u8, @intCast(stat.size)) catch return;
+        defer self.gpa.free(bytes);
+        _ = file.readPositionalAll(self.io, bytes, 0) catch {
+            self.setError("The image could not be read.");
+            return;
+        };
+        self.attachImageBytes(std.fs.path.basename(path), media_type, bytes);
+    }
+
+    /// Opens this computer's file panel and stages the chosen image.
+    pub fn pickImage(self: *App) void {
+        const picked = nanoui.dialog.open(self.gpa, .{
+            .title = "Attach an image",
+            .extensions = &.{ "png", "jpg", "jpeg", "gif", "webp" },
+        }) catch return;
+        const paths = picked orelse return;
+        defer nanoui.dialog.freePaths(self.gpa, paths);
+        for (paths) |p| self.attachFile(p);
+        self.composer.focus();
+    }
+
+    pub fn removeAttachment(self: *App, index: usize) void {
+        if (index >= self.attachments.items.len) return;
+        _ = self.attachments.orderedRemove(index);
+        self.reclaimAttachments();
+        self.composer.focus();
+    }
+
+    /// Puts `@path` at the caret (or appends it when the caret is past the
+    /// end): oi attaches the file when the prompt is sent.
+    pub fn mention(self: *App, path: []const u8) void {
+        const text = self.mentionFor(path);
+        if (text.len == 0) return;
+        const at = @min(self.composer_caret, self.composer.text().len);
+        const before = self.composer.text()[0..at];
+        const lead: []const u8 = if (before.len > 0 and !std.ascii.isWhitespace(before[before.len - 1])) " " else "";
+        const n1 = self.composer.insert(at, lead);
+        const n2 = self.composer.insert(at + n1, text);
+        const n3 = self.composer.insert(at + n1 + n2, " ");
+        self.composer.want_caret = at + n1 + n2 + n3;
+        self.composer.focus();
+    }
+
+    /// How a path is written in a message: relative inside the project,
+    /// quoted when it has spaces.
+    pub fn mentionFor(self: *App, path: []const u8) []const u8 {
+        var p = path;
+        const cwd = std.mem.trimEnd(u8, if (self.current.cwd.len > 0) self.current.cwd else self.project_dir, "/\\");
+        var rel: ?[]const u8 = null;
+        if (cwd.len > 0 and (std.mem.eql(u8, p, cwd) or (p.len > cwd.len and (p[cwd.len] == '/' or p[cwd.len] == '\\') and std.mem.startsWith(u8, p, cwd)))) {
+            rel = if (p.len == cwd.len) "." else p[cwd.len + 1 ..];
+        } else if (self.home_dir.len > 0 and p.len > self.home_dir.len and p[self.home_dir.len] == '/' and std.mem.startsWith(u8, p, self.home_dir)) {
+            rel = std.fmt.allocPrint(self.appA(), "~{s}", .{p[self.home_dir.len..]}) catch p;
+        }
+        if (rel) |r| p = r;
+        var needs_quotes = false;
+        for (p) |ch| if (std.ascii.isWhitespace(ch) or ch == '"') {
+            needs_quotes = true;
+        };
+        if (!needs_quotes) return std.fmt.allocPrint(self.appA(), "@{s}", .{p}) catch "";
+        var out: std.ArrayList(u8) = .empty;
+        out.appendSlice(self.appA(), "@\"") catch return "";
+        for (p) |ch| {
+            if (ch == '"') out.append(self.appA(), '\\') catch return "";
+            out.append(self.appA(), ch) catch return "";
+        }
+        out.append(self.appA(), '"') catch return "";
+        return out.items;
+    }
+
+    /// Opens the rewind dialog for a sent message: the turn is taken back
+    /// to before it, and the draft is filled with its text.
+    pub fn startRewind(self: *App, u: User) void {
+        if (u.parent_id.len == 0 or self.viewingSwarm()) return;
+        if (self.current.running) {
+            self.setError("Wait for the running turn to finish before rewinding.");
+            return;
+        }
+        self.rewind_target = .{
+            .event_id = self.dupSession(u.event_id),
+            .parent_id = self.dupSession(u.parent_id),
+            .text = self.dupSession(u.text),
+        };
+        self.message_menu = null;
+    }
+
+    pub fn cancelRewind(self: *App) void {
+        if (self.rewind_in_flight) return;
+        self.rewind_target = null;
+        self.composer.focus();
+    }
+
+    pub fn confirmRewind(self: *App) void {
+        const t = self.rewind_target orelse return;
+        const c = self.client orelse return;
+        if (self.current.id.len == 0 or self.rewind_in_flight) return;
+        self.rewind_in_flight = true;
+        c.send(.{ .rewind = .{ .sid = self.current.id, .event_id = t.parent_id, .files = t.files } });
+    }
+
+    /// Downloads the session's checkpoint (its exported history).
+    pub fn exportCheckpoint(self: *App) void {
+        const c = self.client orelse return;
+        if (self.current.id.len == 0) return;
+        self.session_menu = false;
+        c.send(.{ .checkpoint = self.current.id });
+    }
+
+    /// The message's context menu (edit from here, copy text).
+    pub fn toggleMessageMenu(self: *App, index: ?usize, rect: ui.Rect) void {
+        if (index != null and self.message_menu != null and self.message_menu.? == index) {
+            self.message_menu = null;
+            return;
+        }
+        self.message_menu = index;
+        self.message_menu_rect = rect;
+    }
+
     pub fn submit(self: *App) void {
-        const raw = std.mem.trim(u8, self.composer.text(), " \t\r\n");
-        if (raw.len == 0) return;
+        const raw = self.draft();
+        if (raw.len == 0 and self.attachments.items.len == 0) return;
         if (self.viewingSwarm()) {
             self.setError("This is a read-only view of a swarm session. Go back to the parent to send a prompt.");
             return;
@@ -407,7 +877,7 @@ pub const App = struct {
         // `/swarm` is a client command, as in the terminal: it starts (or
         // lists, or stops) background sessions instead of becoming a turn.
         // It works while a turn or a prompt POST is in flight.
-        if (parseSwarmCommand(raw) != null) {
+        if (raw.len > 0 and parseSwarmCommand(raw) != null) {
             self.handleSwarm(raw);
             return;
         }
@@ -415,6 +885,7 @@ pub const App = struct {
         // A prompt POST is still waiting for its answer. Do not replace its
         // in-flight text with a second one; leave this draft in the box.
         if (self.in_flight != null) return;
+        const images = self.encodedAttachments();
         // While POST /session is in flight the old conversation is still in
         // `current`; hold the prompt so it goes to the new session instead
         // of the one being replaced.
@@ -423,7 +894,8 @@ pub const App = struct {
             // when POST /session answers instead of dropping it.
             self.pending_text = self.dupApp(raw);
             self.composer.clear();
-            if (!self.creating) self.newChat();
+            self.attachments.clearRetainingCapacity();
+            if (!self.creating) self.createSessionNow(self.projectCwd());
             return;
         }
         if (self.current.running or self.queued.items.len > 0) {
@@ -433,16 +905,24 @@ pub const App = struct {
                 self.setError("The queue is full; wait for the running turn to finish.");
                 return;
             }
-            self.queued.append(self.gpa, .{ .text = self.dupApp(raw), .model = self.dupApp(self.modelForCurrent()) }) catch {
+            self.queued.append(self.gpa, .{ .text = self.dupApp(raw), .model = self.dupApp(self.modelForCurrent()), .images = images }) catch {
                 self.setError("The prompt could not be queued.");
                 return;
             };
             self.composer.clear();
+            self.attachments.clearRetainingCapacity();
             self.clearError();
             return;
         }
-        self.sendPrompt(raw);
+        self.sendPromptWith(raw, images);
         self.composer.clear();
+        self.attachments.clearRetainingCapacity();
+    }
+
+    /// The staged images, copied for a queued prompt.
+    fn encodedAttachments(self: *App) []const Attachment {
+        if (self.attachments.items.len == 0) return &.{};
+        return self.appA().dupe(Attachment, self.attachments.items) catch &.{};
     }
 
     // ---- swarms -----------------------------------------------------------------
@@ -471,7 +951,7 @@ pub const App = struct {
                         self.setError("The swarm could not be queued.");
                         return;
                     };
-                    if (!self.creating) self.newChat();
+                    if (!self.creating) self.createSessionNow(self.projectCwd());
                     return;
                 }
                 self.sendSwarm(text, task);
@@ -819,14 +1299,7 @@ pub const App = struct {
         const next = self.queued.orderedRemove(0);
         // The model was chosen when the prompt was typed.
         if (next.model.len > 0) self.chosen_model = self.dupSession(next.model);
-        self.sendPrompt(next.text);
-    }
-
-    fn clearQueue(self: *App) void {
-        self.queued.clearRetainingCapacity();
-        // A pending prompt belongs to the session it was sent to; its
-        // answer is no longer relevant once the app moves elsewhere.
-        self.in_flight = null;
+        self.sendPromptWith(next.text, next.images);
     }
 
     fn requestSession(self: *App, id: []const u8) void {
@@ -835,22 +1308,179 @@ pub const App = struct {
         c.send(.{ .session = .{ .id = id, .epoch = self.prompt_epoch } });
     }
 
+    /// Sends a prompt as a turn on the current session.
     fn sendPrompt(self: *App, text: []const u8) void {
+        self.sendPromptWith(text, &.{});
+    }
+
+    fn sendPromptWith(self: *App, text: []const u8, images: []const Attachment) void {
         const c = self.client orelse return;
         if (self.current.id.len == 0 or self.in_flight != null) return;
         const sid = self.dupSession(self.current.id);
         const copy = self.dupSession(text);
-        self.current.items.append(self.sessionA(), .{ .user = .{ .text = copy, .steer = false } }) catch {};
+        self.current.items.append(self.sessionA(), .{ .user = .{ .text = copy, .images = images.len } }) catch {};
         self.current.running = true;
         self.current.loaded = true;
-        const model = self.modelForCurrent();
         self.prompt_epoch +%= 1;
         self.clearError();
+        const images_copy = self.appA().dupe(Attachment, images) catch &.{};
         // Keep the sent prompt in the session arena so a 409 can put the
         // exact text and model back at the front of the queue.
-        self.in_flight = .{ .text = copy, .model = self.dupSession(model) };
-        c.send(.{ .prompt = .{ .sid = sid, .text = copy, .model = model } });
+        self.in_flight = .{ .text = copy, .model = self.dupSession(self.modelForCurrent()), .images = images_copy };
+        const model = self.modelForCurrent();
+        const effort = self.effortForCurrent();
+        const fast = self.fastForCurrent();
+        const payloads = self.gpa.alloc(client_mod.ImagePayload, images.len) catch return;
+        defer self.gpa.free(payloads);
+        for (images, 0..) |im, i| payloads[i] = .{ .media_type = im.media_type, .data = im.data };
+        const effort_copy = self.dupSession(effort);
+        c.send(.{ .prompt = .{
+            .sid = sid,
+            .text = copy,
+            .model = model,
+            .effort = effort_copy,
+            .fast = fast,
+            .images = payloads,
+        } });
         self.pending_text = "";
+    }
+
+    /// The effort the next prompt goes out with ("": the configured one).
+    pub fn effortForCurrent(self: *App) []const u8 {
+        if (self.chosen_effort.len == 0) return "";
+        const levels = self.effortsForCurrent();
+        if (levels.len == 0) return self.chosen_effort;
+        for (levels) |l| if (std.mem.eql(u8, l, self.chosen_effort)) return self.chosen_effort;
+        return levels[levels.len - 1];
+    }
+
+    pub fn fastForCurrent(self: *App) bool {
+        if (!self.modelSupportsFast(self.modelForCurrent())) return false;
+        return self.chosen_fast;
+    }
+
+    pub fn modelSupportsFast(self: *const App, id: []const u8) bool {
+        for (self.models) |m| if (std.mem.eql(u8, m.id, id)) return m.fast;
+        return false;
+    }
+
+    /// The effort levels the current model accepts (empty: it does not
+    /// reason; `any_effort` when the server sent `null` or omitted it).
+    pub fn effortsForCurrent(self: *App) []const []const u8 {
+        const m = self.currentModel() orelse return any_effort;
+        if (!m.reports_efforts) return any_effort;
+        return m.efforts;
+    }
+
+    pub const any_effort: []const []const u8 = &.{ "low", "medium", "high", "xhigh", "max" };
+
+    pub fn currentModel(self: *const App) ?ModelInfo {
+        for (self.models) |m| if (std.mem.eql(u8, m.id, self.modelForCurrent())) return m;
+        return null;
+    }
+
+    pub fn chooseEffort(self: *App, level: []const u8) void {
+        self.chosen_effort = self.dupApp(level);
+    }
+
+    pub fn chooseFast(self: *App, on: bool) void {
+        self.chosen_fast = on;
+    }
+
+    /// Adds or removes a model from the favorites, kept across sessions.
+    pub fn toggleFavorite(self: *App, id: []const u8) void {
+        for (self.favorites.items, 0..) |f, i| {
+            if (std.mem.eql(u8, f, id)) {
+                self.gpa.free(self.favorites.orderedRemove(i));
+                return;
+            }
+        }
+        const copy = self.gpa.dupe(u8, id) catch return;
+        self.favorites.append(self.gpa, copy) catch self.gpa.free(copy);
+    }
+
+    pub fn isFavorite(self: *const App, id: []const u8) bool {
+        for (self.favorites.items) |f| if (std.mem.eql(u8, f, id)) return true;
+        return false;
+    }
+
+    /// The models of a picker tab, in the server's order, allocated in
+    /// `a` (callers in a view pass the frame allocator).
+    pub fn modelsForTab(self: *App, a: Allocator, tab: ModelTab, query: []const u8) []const ModelInfo {
+        const q = std.mem.trim(u8, query, " \t\r\n");
+        var out: std.ArrayList(ModelInfo) = .empty;
+        if (q.len > 0) {
+            // Searching looks through every provider, connected first.
+            var rest: std.ArrayList(ModelInfo) = .empty;
+            for (self.models) |m| {
+                if (!containsIgnoreCase(m.name, q) and !containsIgnoreCase(m.id, q)) continue;
+                if (m.connected) out.append(a, m) catch {} else rest.append(a, m) catch {};
+            }
+            for (rest.items) |m| out.append(a, m) catch {};
+            return out.items;
+        }
+        switch (tab) {
+            .favorites => {
+                for (self.favorites.items) |id| {
+                    for (self.models) |m| if (std.mem.eql(u8, m.id, id)) {
+                        out.append(a, m) catch {};
+                    };
+                }
+            },
+            .provider => |pid| {
+                for (self.models) |m| if (std.mem.eql(u8, m.provider_id, pid)) {
+                    out.append(a, m) catch {};
+                };
+            },
+        }
+        return out.items;
+    }
+
+    /// The picker's rail: providers with credentials first, in the server's
+    /// order, allocated in `a`.
+    pub fn providers(self: *App, a: Allocator) []const Provider {
+        var seen: std.ArrayList(Provider) = .empty;
+        var out: std.ArrayList(Provider) = .empty;
+        for (self.models) |m| {
+            var found = false;
+            for (seen.items) |*p| {
+                if (std.mem.eql(u8, p.id, m.provider_id)) {
+                    p.connected = p.connected or m.connected;
+                    found = true;
+                }
+            }
+            if (found) continue;
+            seen.append(a, .{ .id = m.provider_id, .name = m.provider, .connected = m.connected }) catch {};
+        }
+        for (seen.items) |p| if (p.connected) {
+            out.append(a, p) catch {};
+        };
+        for (seen.items) |p| if (!p.connected) {
+            out.append(a, p) catch {};
+        };
+        return out.items;
+    }
+
+    pub fn toggleModels(self: *App) void {
+        self.show_models = !self.show_models;
+        if (self.show_models) {
+            self.model_search.clear();
+            self.model_search.focus();
+            // Open on the favorites when there are any, else on the current
+            // model's provider.
+            if (self.favorites.items.len > 0) {
+                self.model_tab = .favorites;
+            } else if (self.currentModel()) |m| {
+                self.model_tab = .{ .provider = self.dupApp(m.provider_id) };
+            } else {
+                var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+                defer scratch.deinit();
+                const list = self.providers(scratch.allocator());
+                if (list.len > 0) self.model_tab = .{ .provider = self.dupApp(list[0].id) };
+            }
+        } else {
+            self.composer.focus();
+        }
     }
 
     pub fn stop(self: *App) void {
@@ -898,9 +1528,10 @@ pub const App = struct {
             if (self.swarm_view_label.len > 0) return self.swarm_view_label;
             return "Swarm session";
         }
+        if (self.drafting or self.creating) return "New session";
         if (self.current.title.len > 0) return self.current.title;
         if (self.current.id.len > 0) return "New conversation";
-        return "oi";
+        return "New session";
     }
 
     pub fn setWindowTitle(self: *App) void {
@@ -924,18 +1555,15 @@ pub const App = struct {
         self.seq +%= 1;
     }
 
-    pub fn queuedCount(self: *const App) usize {
-        return self.queued.items.len;
+    /// Wall-clock time in nanoseconds, with a fixed epoch when the app was
+    /// built with no `Io` (as unit tests do with `undefined`).
+    pub fn nowNs(self: *const App) i64 {
+        if (@intFromPtr(self.io.vtable) == 0) return demo_epoch_ns;
+        return @intCast(Io.Timestamp.now(self.io, .real).nanoseconds);
     }
 
-    pub fn toggleModels(self: *App) void {
-        self.show_models = !self.show_models;
-        if (self.show_models) {
-            self.model_search.clear();
-            self.model_search.focus();
-        } else {
-            self.composer.focus();
-        }
+    pub fn queuedCount(self: *const App) usize {
+        return self.queued.items.len;
     }
 
     pub fn modelMatches(self: *const App, m: ModelInfo) bool {
@@ -1021,8 +1649,9 @@ pub const App = struct {
         self.slash_index = 0;
     }
 
-    fn dupApp(self: *App, s: []const u8) []const u8 {
-        return self.appA().dupe(u8, s) catch "";
+    fn dupApp(self: *App, s: anytype) @TypeOf(s) {
+        const Child = std.meta.Child(@TypeOf(s));
+        return self.appA().dupe(Child, s) catch s;
     }
     fn dupSession(self: *App, s: []const u8) []const u8 {
         return self.sessionA().dupe(u8, s) catch "";
@@ -1049,12 +1678,17 @@ pub const App = struct {
             },
             .health => self.onHealth(msg),
             .sessions => self.onSessions(msg),
+            .projects => self.onProjects(msg),
+            .add_project => self.onProjectChanged(msg, "Could not add the project"),
+            .remove_project => self.onProjectChanged(msg, "Could not remove the project"),
             .models => self.onModels(msg),
             .commands => self.onCommands(msg),
             .permissions => self.onPermissions(msg),
             .session => self.onSession(msg),
             .create => self.onCreate(msg),
             .prompt => self.onPrompt(msg),
+            .rewind => self.onRewind(msg),
+            .checkpoint => self.onCheckpoint(msg),
             .swarm => self.onSwarm(msg),
             .swarms => self.onSwarms(msg),
             .swarms_all => self.onAllSwarms(msg),
@@ -1102,6 +1736,7 @@ pub const App = struct {
         self.clearError();
         if (self.client) |c| {
             c.send(.sessions);
+            c.send(.projects);
             c.send(.models);
             c.send(.commands);
             c.send(.permissions);
@@ -1133,20 +1768,55 @@ pub const App = struct {
                 .title = dup(a, jsonx.str(v, "title")),
                 .cwd = dup(a, jsonx.str(v, "cwd")),
                 .events = jsonx.int(v, "events"),
+                .created_ns = jsonx.int(v, "created_ns"),
                 .running = jsonx.boolean(v, "running"),
             }) catch break;
         }
         self.sessions = out.items;
-        if (self.current.id.len == 0 and !self.creating) {
+        if (self.current.id.len == 0 and !self.creating and !self.drafting) {
             if (self.sessions.len > 0) {
                 self.selectSession(self.sessions[0].id);
             } else if (!self.demo) {
-                self.newChat();
+                self.startDraft("");
             }
         }
         // The refresh after turn_end races with the history load it also
         // starts: let that load refresh first, then send a queued prompt.
         if (self.pending_session_loads == 0) self.flushQueue();
+    }
+
+    /// `/project`: the directories sessions ran in plus the added ones,
+    /// most recently used first, and where a session starts by default.
+    fn onProjects(self: *App, msg: client_mod.Message) void {
+        if (msg.status != 200) {
+            if (msg.status >= 400 and msg.status != 404) self.setStatusError(msg, "Could not load projects");
+            return;
+        }
+        const parsed = std.json.parseFromSlice(Value, self.gpa, msg.body, .{}) catch return;
+        defer parsed.deinit();
+        self.resetProjects();
+        const list = jsonx.array(parsed.value, "projects");
+        const a = self.projects_arena.allocator();
+        var out: std.ArrayList(ProjectInfo) = .empty;
+        for (list) |v| {
+            out.append(a, .{
+                .path = dup(a, jsonx.str(v, "path")),
+                .name = dup(a, jsonx.str(v, "name")),
+                .sessions = jsonx.int(v, "sessions"),
+                .last_ns = jsonx.int(v, "last_ns"),
+            }) catch break;
+        }
+        self.projects = out.items;
+        self.default_cwd = self.dupApp(jsonx.str(parsed.value, "default"));
+        self.home_dir = self.dupApp(jsonx.str(parsed.value, "home"));
+    }
+
+    fn onProjectChanged(self: *App, msg: client_mod.Message, fallback: []const u8) void {
+        if (msg.status >= 400) {
+            self.setStatusError(msg, fallback);
+            return;
+        }
+        if (self.client) |c| c.send(.projects);
     }
 
     fn onModels(self: *App, msg: client_mod.Message) void {
@@ -1158,15 +1828,29 @@ pub const App = struct {
         const a = self.models_arena.allocator();
         var out: std.ArrayList(ModelInfo) = .empty;
         for (list) |v| {
+            const provider_id = jsonx.str(v, "provider");
+            const raw_efforts = jsonx.get(v, "efforts");
+            const reports = if (raw_efforts) |re| re != .null else false;
+            var efforts: std.ArrayList([]const u8) = .empty;
+            for (jsonx.array(v, "efforts")) |e| {
+                const level = jsonx.string(e);
+                if (level.len > 0) efforts.append(a, dup(a, level)) catch {};
+            }
             out.append(a, .{
                 .id = dup(a, jsonx.str(v, "id")),
                 .name = dup(a, jsonx.str(v, "name")),
-                .provider = dup(a, jsonx.str(v, "provider_name")),
+                .provider = dup(a, providerName(provider_id, jsonx.str(v, "provider_name"), a)),
+                .provider_id = dup(a, provider_id),
                 .connected = jsonx.boolean(v, "connected"),
+                .efforts = efforts.items,
+                .reports_efforts = reports,
+                .fast = jsonx.boolean(v, "fast"),
             }) catch break;
         }
         self.models = out.items;
         self.default_model = dup(a, jsonx.str(parsed.value, "current"));
+        self.default_effort = self.dupApp(jsonx.str(parsed.value, "effort"));
+        self.default_fast = jsonx.boolean(parsed.value, "fast");
         if (self.chosen_model.len == 0 and self.current.id.len == 0) self.chosen_model = self.dupApp(self.default_model);
     }
 
@@ -1211,6 +1895,7 @@ pub const App = struct {
 
     fn onCreate(self: *App, msg: client_mod.Message) void {
         self.creating = false;
+        self.drafting = false;
         defer self.creating_cwd = "";
         if (msg.status < 200 or msg.status >= 300) {
             self.restorePendingText();
@@ -1336,6 +2021,7 @@ pub const App = struct {
             self.queued.insert(self.gpa, 0, .{
                 .text = self.dupApp(sent.text),
                 .model = self.dupApp(sent.model),
+                .images = self.dupApp(sent.images),
             }) catch {};
             self.dropOptimisticUser(sent.text);
             if (msg.status == 409) {
@@ -1353,7 +2039,67 @@ pub const App = struct {
         // A rejected prompt (unknown model, empty expansion) should not
         // vanish: put it back in the composer when there is no new draft.
         if (self.composer.text().len == 0) self.composer.set(sent.text);
+        if (self.attachments.items.len == 0) self.restoreImages(sent.images);
         self.setStatusError(msg, "The turn could not start");
+    }
+
+    fn clearQueue(self: *App) void {
+        self.queued.clearRetainingCapacity();
+        // A pending prompt belongs to the session it was sent to; its
+        // answer is no longer relevant once the app moves elsewhere.
+        self.in_flight = null;
+    }
+
+    /// When a sent prompt cannot start, its staged images go back to the
+    /// composer with its text.
+    fn restoreImages(self: *App, images: []const Attachment) void {
+        for (images) |im| self.attachments.append(self.gpa, im) catch {};
+    }
+
+    fn onRewind(self: *App, msg: client_mod.Message) void {
+        self.rewind_in_flight = false;
+        const target = self.rewind_target;
+        self.rewind_target = null;
+        if (msg.status < 200 or msg.status >= 300) {
+            if (msg.status >= 400) self.setStatusError(msg, "Could not rewind") else self.setError("Could not rewind; is oi serve running?");
+            return;
+        }
+        if (target) |t| {
+            if (self.composer.text().len == 0) self.composer.set(t.text);
+            self.composer.focus();
+        }
+        const c = self.client orelse return;
+        if (self.current.id.len > 0) {
+            c.send(.sessions);
+            self.requestSwarms();
+            self.requestSession(self.current.id);
+        }
+    }
+
+    fn onCheckpoint(self: *App, msg: client_mod.Message) void {
+        if (msg.status < 200 or msg.status >= 300) {
+            if (msg.status >= 400) self.setStatusError(msg, "Could not export the checkpoint") else self.setError("Could not export the checkpoint; is oi serve running?");
+            return;
+        }
+        if (self.saveCheckpoint(msg.body)) |path| {
+            const note = std.fmt.allocPrint(self.sessionA(), "Checkpoint exported to {s}", .{path}) catch "Checkpoint exported.";
+            self.addNote(note, .info);
+        } else {
+            self.setError("The checkpoint could not be written.");
+        }
+    }
+
+    /// Writes a checkpoint to a file the user picks. Null when cancelled.
+    fn saveCheckpoint(self: *App, body: []const u8) ?[]const u8 {
+        var buf: [128]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "oi-{s}.json", .{if (self.current.id.len > 0) self.current.id else "session"}) catch "oi-session.json";
+        const picked = nanoui.dialog.save(self.gpa, .{ .name = name, .extensions = &.{"json"} }) catch return null;
+        const path = picked orelse return null;
+        defer self.gpa.free(path);
+        const file = std.Io.Dir.cwd().createFile(self.io, path, .{}) catch return null;
+        defer file.close(self.io);
+        file.writeStreamingAll(self.io, body) catch return null;
+        return self.sessionA().dupe(u8, path) catch null;
     }
 
     fn onCancel(self: *App, msg: client_mod.Message) void {
@@ -1470,14 +2216,23 @@ pub const App = struct {
             const name = self.dupSession(jsonx.str(v, "tool_name"));
             const id = self.dupSession(jsonx.str(v, "tool_id"));
             var preview = self.dupSession(text);
-            if (preview.len == 0 and jsonx.str(v, "raw").len > 0) {
+            var shown = ToolInput{};
+            if (jsonx.str(v, "raw").len > 0) {
                 const raw = std.json.parseFromSlice(Value, self.gpa, jsonx.str(v, "raw"), .{}) catch null;
                 if (raw) |r| {
                     defer r.deinit();
-                    preview = self.dupSession(jsonx.toolPreview(a, name, r.value));
+                    if (preview.len == 0) preview = self.dupSession(jsonx.toolPreview(a, name, r.value));
+                    shown = toolInput(a, name, r.value);
                 }
             }
-            self.current.items.append(a, .{ .tool = .{ .id = id, .name = name, .preview = preview } }) catch {};
+            self.current.items.append(a, .{ .tool = .{
+                .id = id,
+                .name = name,
+                .preview = preview,
+                .input_label = shown.label,
+                .input_text = shown.text,
+                .input_diff = shown.diff,
+            } }) catch {};
             return;
         }
         if (std.mem.eql(u8, kind, "tool_result")) {
@@ -1488,6 +2243,7 @@ pub const App = struct {
                 t.done = true;
                 t.is_error = jsonx.boolean(v, "is_error");
                 t.activity = "";
+                if (jsonx.str(v, "child").len > 0) t.child = self.dupSession(jsonx.str(v, "child"));
                 if (t.is_error) t.expanded = true;
             }
             return;
@@ -1645,12 +2401,23 @@ pub const App = struct {
     fn buildHistory(self: *App, v: Value) void {
         const a = self.sessionA();
         const path = jsonx.array(v, "path");
-        for (path) |ev| {
+        for (path, 0..) |ev, idx| {
             const kind = jsonx.str(ev, "kind");
             const payload = jsonx.get(ev, "payload") orelse continue;
             if (std.mem.eql(u8, kind, "user")) {
                 const text = jsonx.str(payload, "text");
-                if (text.len > 0) self.current.items.append(a, .{ .user = .{ .text = dup(a, text) } }) catch {};
+                if (text.len > 0) {
+                    var images: usize = 0;
+                    for (jsonx.array(payload, "blocks")) |blk| {
+                        if (std.mem.eql(u8, jsonx.str(blk, "type"), "image")) images += 1;
+                    }
+                    self.current.items.append(a, .{ .user = .{
+                        .text = dup(a, text),
+                        .images = images,
+                        .event_id = dup(a, jsonx.str(ev, "id")),
+                        .parent_id = if (idx > 0) dup(a, jsonx.str(path[idx - 1], "id")) else "",
+                    } }) catch {};
+                }
             } else if (std.mem.eql(u8, kind, "steer")) {
                 const text = jsonx.str(payload, "text");
                 if (text.len > 0) self.current.items.append(a, .{ .user = .{ .text = dup(a, text), .steer = true } }) catch {};
@@ -1675,10 +2442,14 @@ pub const App = struct {
                     const name = dup(a, jsonx.str(blk, "name"));
                     const id = dup(a, jsonx.str(blk, "id"));
                     const input = jsonx.get(blk, "input") orelse Value{ .null = {} };
+                    const shown = toolInput(a, name, input);
                     self.current.items.append(a, .{ .tool = .{
                         .id = id,
                         .name = name,
                         .preview = dup(a, jsonx.toolPreview(a, name, input)),
+                        .input_label = shown.label,
+                        .input_text = shown.text,
+                        .input_diff = shown.diff,
                     } }) catch {};
                 }
                 if (std.mem.eql(u8, jsonx.str(payload, "stop_reason"), "refusal")) {
@@ -1690,6 +2461,7 @@ pub const App = struct {
                     appendCapped(a, &t.output, jsonx.stripTaint(jsonx.str(payload, "content")), 24 * 1024);
                     t.done = true;
                     t.is_error = jsonx.boolean(payload, "is_error");
+                    if (jsonx.str(payload, "child").len > 0) t.child = dup(a, jsonx.str(payload, "child"));
                     if (t.is_error) t.expanded = true;
                 }
             } else if (std.mem.eql(u8, kind, "compaction")) {
@@ -1756,6 +2528,7 @@ pub const App = struct {
 
     fn seedDemo(self: *App) !void {
         self.resetSessions();
+        self.resetProjects();
         self.resetModels();
         self.resetCommands();
         self.resetPermissions();
@@ -1763,16 +2536,35 @@ pub const App = struct {
         self.resetSwarms();
         const a = self.appA();
         const website = try std.fmt.allocPrint(a, "{s}/website", .{self.project_dir});
-        self.sessions = try a.alloc(SessionInfo, 3);
-        self.sessions[0] = .{ .id = "s_demo_native", .title = "Native app client with nanoui", .cwd = self.project_dir, .events = 18, .running = false };
-        self.sessions[1] = .{ .id = "s_demo_swarm", .title = "Review the swarm integration", .cwd = self.project_dir, .events = 42, .running = false };
-        self.sessions[2] = .{ .id = "s_demo_site", .title = "Polish the docs site", .cwd = website, .events = 9, .running = false };
-        self.models = try a.alloc(ModelInfo, 4);
-        self.models[0] = .{ .id = "anthropic/claude-opus-5-5", .name = "Claude Opus 5.5", .provider = "Anthropic", .connected = true };
-        self.models[1] = .{ .id = "openai/gpt-6.2-sol", .name = "GPT-6.2 Sol", .provider = "OpenAI", .connected = true };
-        self.models[2] = .{ .id = "google/gemini-pro-latest", .name = "Gemini Pro", .provider = "Google", .connected = true };
-        self.models[3] = .{ .id = "opencode/claude-opus-5-5", .name = "Claude Opus 5.5", .provider = "OpenCode", .connected = false };
+        const now = self.nowNs();
+        const sessions = try a.alloc(SessionInfo, 3);
+        sessions[0] = .{ .id = "s_demo_native", .title = "Native app client with nanoui", .cwd = self.project_dir, .events = 18, .created_ns = now - 3 * std.time.ns_per_hour, .running = false };
+        sessions[1] = .{ .id = "s_demo_swarm", .title = "Review the swarm integration", .cwd = self.project_dir, .events = 42, .created_ns = now - 26 * std.time.ns_per_hour, .running = false };
+        sessions[2] = .{ .id = "s_demo_site", .title = "Polish the docs site", .cwd = website, .events = 9, .created_ns = now - 3 * std.time.ns_per_day, .running = false };
+        self.sessions = sessions;
+        const projects = try a.alloc(ProjectInfo, 2);
+        projects[0] = .{ .path = self.project_dir, .name = "app", .sessions = 2, .last_ns = now };
+        projects[1] = .{ .path = website, .name = "website", .sessions = 1, .last_ns = now - 3 * std.time.ns_per_day };
+        self.projects = projects;
+        self.default_cwd = self.project_dir;
+        self.models = try a.alloc(ModelInfo, 5);
+        self.models[0] = .{
+            .id = "anthropic/claude-opus-5-5",
+            .name = "Claude Opus 5.5",
+            .provider = "Anthropic",
+            .provider_id = "anthropic",
+            .connected = true,
+            .efforts = try a.dupe([]const u8, &.{ "low", "medium", "high", "xhigh", "max" }),
+            .fast = true,
+        };
+        self.models[1] = .{ .id = "anthropic/claude-sonnet-5-5", .name = "Claude Sonnet 5.5", .provider = "Anthropic", .provider_id = "anthropic", .connected = true, .reports_efforts = true, .efforts = &.{} };
+        self.models[2] = .{ .id = "openai/gpt-6.2-sol", .name = "GPT-6.2 Sol", .provider = "OpenAI", .provider_id = "openai", .connected = true, .efforts = try a.dupe([]const u8, &.{ "low", "medium", "high" }) };
+        self.models[3] = .{ .id = "google/gemini-pro-latest", .name = "Gemini Pro", .provider = "Google", .provider_id = "google", .connected = true };
+        self.models[4] = .{ .id = "opencode/claude-opus-5-5", .name = "Claude Opus 5.5", .provider = "OpenCode", .provider_id = "opencode", .connected = false };
         self.default_model = self.models[0].id;
+        for (self.favorites.items) |f| self.gpa.free(f);
+        self.favorites.clearRetainingCapacity();
+        try self.favorites.append(self.gpa, try self.gpa.dupe(u8, self.models[0].id));
         self.commands = try a.alloc(CommandInfo, 4);
         self.commands[0] = .{ .name = "compact", .description = "Summarize the conversation to free context" };
         self.commands[1] = .{ .name = "review", .description = "Review the current changes" };
@@ -1786,7 +2578,7 @@ pub const App = struct {
         };
         self.chosen_model = self.models[0].id;
         const sa = self.sessionA();
-        try self.current.items.append(sa, .{ .user = .{ .text = "Add a native app client for oi. Keep the TUI and web UI, and make the app talk to oi serve." } });
+        try self.current.items.append(sa, .{ .user = .{ .text = "Add a native app client for oi. Keep the TUI and web UI, and make the app talk to oi serve.", .event_id = "e_user_1", .parent_id = "e_0" } });
         try self.current.items.append(sa, .{ .assistant = .{
             .open = false,
             .thinking = try initText(sa,
@@ -1807,6 +2599,9 @@ pub const App = struct {
                 \\cd app && zig build run
                 \\```
                 \\
+                \\- [x] Align the shell and timeline with the web client
+                \\- [ ] Verify task lists in markdown
+                \\
                 \\The TUI and web UI stay as they are.
             ),
         } });
@@ -1814,8 +2609,20 @@ pub const App = struct {
             .id = "t_demo_1",
             .name = "bash",
             .preview = "git status --short",
+            .input_label = "command",
+            .input_text = "git status --short",
             .done = true,
             .output = try initText(sa, " M src/subagent.zig\n M src/cli/tui.zig\n"),
+        } });
+        try self.current.items.append(sa, .{ .tool = .{
+            .id = "t_demo_2",
+            .name = "edit",
+            .preview = "app/src/view.zig",
+            .input_label = "app/src/view.zig",
+            .input_text = "- const mark = ui.div(c).size(28, 28).rounded(8).bg(look.theme.text).center();\n+ const mark = ui.div(c).size(28, 28).rounded(8).bg(look.solid).center();",
+            .input_diff = true,
+            .done = true,
+            .output = try initText(sa, "The file was edited.\n"),
         } });
         try self.current.items.append(sa, .{ .assistant = .{
             .open = false,
@@ -1845,6 +2652,121 @@ fn commandMatches(name: []const u8, query: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(name, query) or containsIgnoreCase(name, query);
 }
 
+/// What a tool call's body shows, as the web client's `toolInput` does.
+pub const ToolInput = struct {
+    label: []const u8 = "",
+    text: []const u8 = "",
+    diff: bool = false,
+};
+
+pub fn toolInput(a: Allocator, name: []const u8, input: Value) ToolInput {
+    const en = std.mem.eql;
+    if (en(u8, name, "bash")) return .{ .label = "command", .text = jsonx.str(input, "command") };
+    if (en(u8, name, "write")) {
+        const path = jsonx.str(input, "path");
+        return .{ .label = if (path.len > 0) path else "content", .text = jsonx.str(input, "content") };
+    }
+    if (en(u8, name, "edit")) {
+        var out: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, jsonx.str(input, "old_string"), '\n');
+        while (lines.next()) |l| {
+            out.appendSlice(a, "-") catch {};
+            out.appendSlice(a, l) catch {};
+            out.append(a, '\n') catch {};
+        }
+        lines = std.mem.splitScalar(u8, jsonx.str(input, "new_string"), '\n');
+        while (lines.next()) |l| {
+            out.appendSlice(a, "+") catch {};
+            out.appendSlice(a, l) catch {};
+            out.append(a, '\n') catch {};
+        }
+        if (out.items.len > 0) _ = out.pop();
+        const path = jsonx.str(input, "path");
+        return .{ .label = if (path.len > 0) path else "edit", .text = out.items, .diff = true };
+    }
+    if (en(u8, name, "codemode")) return .{ .label = "code", .text = jsonx.str(input, "code") };
+    if (en(u8, name, "agent")) {
+        const task = jsonx.str(input, "task");
+        return .{ .label = "task", .text = if (task.len > 0) task else jsonx.str(input, "message") };
+    }
+    if (en(u8, name, "read") or en(u8, name, "glob") or en(u8, name, "grep") or en(u8, name, "web_fetch") or en(u8, name, "web_search")) return .{};
+    // Any other tool: its input as JSON, when it has any.
+    const keys = switch (input) {
+        .object => |o| o.count(),
+        else => 0,
+    };
+    if (keys == 0) return .{};
+    const pretty = std.json.Stringify.valueAlloc(a, input, .{ .whitespace = .indent_2 }) catch return .{};
+    return .{ .label = "input", .text = pretty };
+}
+
+/// For providers the catalog knows only by id (subscriptions, local servers).
+fn providerName(id: []const u8, from_server: []const u8, a: Allocator) []const u8 {
+    if (from_server.len > 0 and !std.mem.eql(u8, from_server, id)) return dup(a, from_server);
+    const known = [_]struct { id: []const u8, name: []const u8 }{
+        .{ .id = "codex", .name = "ChatGPT" },
+        .{ .id = "grok", .name = "Grok" },
+        .{ .id = "ollama", .name = "Ollama" },
+        .{ .id = "lmstudio", .name = "LM Studio" },
+    };
+    for (known) |k| if (std.mem.eql(u8, id, k.id)) return dup(a, k.name);
+    // A readable form of the id: `some-provider` → `Some Provider`.
+    var out: std.ArrayList(u8) = .empty;
+    var upper_next = true;
+    for (id) |ch| {
+        if (ch == '-' or ch == '_') {
+            upper_next = true;
+            out.append(a, ' ') catch return dup(a, id);
+            continue;
+        }
+        out.append(a, if (upper_next) std.ascii.toUpper(ch) else ch) catch return dup(a, id);
+        upper_next = false;
+    }
+    if (out.items.len == 0) return dup(a, id);
+    return out.items;
+}
+
+/// `created_ns` as the sidebar shows it: now, 5m, 3h, 2d, or a date.
+pub fn relativeTime(now_ns: i64, created_ns: i64) []const u8 {
+    if (created_ns <= 0) return "";
+    const s = @divTrunc(now_ns - created_ns, std.time.ns_per_s);
+    if (s < 60) return "now";
+    if (s < 3600) return "m";
+    if (s < 86400) return "h";
+    if (s < 86400 * 30) return "d";
+    return "date";
+}
+
+/// The sidebar's relative time with its number, in `buf`.
+pub fn relativeTimeBuf(buf: []u8, now_ns: i64, created_ns: i64) []const u8 {
+    if (created_ns <= 0) return "";
+    const s = @max(0, @divTrunc(now_ns - created_ns, std.time.ns_per_s));
+    if (s < 60) return "now";
+    if (s < 3600) return std.fmt.bufPrint(buf, "{d}m", .{@divTrunc(s, 60)}) catch "";
+    if (s < 86400) return std.fmt.bufPrint(buf, "{d}h", .{@divTrunc(s, 3600)}) catch "";
+    if (s < 86400 * 30) return std.fmt.bufPrint(buf, "{d}d", .{@divTrunc(s, 86400)}) catch "";
+    return dateLabel(buf, created_ns);
+}
+
+/// `Mar 5` for a session older than a month.
+fn dateLabel(buf: []u8, ns: i64) []const u8 {
+    const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(@divTrunc(ns, std.time.ns_per_s)) };
+    const day = epoch.getEpochDay();
+    const yd = day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    const month = names[@min(11, md.month.numeric() - 1)];
+    return std.fmt.bufPrint(buf, "{s} {d}", .{ month, md.day_index + 1 }) catch "";
+}
+
+/// `1.2k` for a token count, `843` below a thousand.
+pub fn compactNumber(buf: []u8, n: i64) []const u8 {
+    if (n < 1000) return std.fmt.bufPrint(buf, "{d}", .{n}) catch "";
+    if (n < 10000) return std.fmt.bufPrint(buf, "{d:.1}k", .{@as(f64, @floatFromInt(n)) / 1000.0}) catch "";
+    if (n < 1_000_000) return std.fmt.bufPrint(buf, "{d}k", .{@divTrunc(n, 1000)}) catch "";
+    return std.fmt.bufPrint(buf, "{d:.1}M", .{@as(f64, @floatFromInt(n)) / 1_000_000.0}) catch "";
+}
+
 /// `/swarm` is handled by the client, as `/swarm` is in the terminal: a
 /// task starts a parallel session, no argument lists this session's swarms,
 /// and `stop <id|all>` cancels them. A word that merely starts with
@@ -1872,6 +2794,9 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     }
     return false;
 }
+
+/// A fixed clock for tests that pass no `Io`.
+const demo_epoch_ns: i64 = 1_790_000_000 * std.time.ns_per_s;
 
 fn initText(a: Allocator, text: []const u8) !std.ArrayList(u8) {
     var out: std.ArrayList(u8) = .empty;
@@ -1994,6 +2919,87 @@ fn permissionFrom(a: Allocator, v: Value, raw: Value, id: []const u8) Permission
         .diff = dup(a, jsonx.str(raw, "diff")),
         .rules = rules.items,
     };
+}
+
+test "a new session stays a draft until its first prompt is sent" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    a.client = client;
+
+    a.startDraft("/tmp/project-a");
+    try std.testing.expect(a.drafting);
+    try std.testing.expectEqualStrings("New session", a.currentTitle());
+    try std.testing.expectEqual(@as(usize, 0), client.pending.items.len);
+
+    a.composer.set("hello from the home page");
+    a.submit();
+    try std.testing.expect(!a.drafting);
+    try std.testing.expect(a.creating);
+    try std.testing.expectEqual(@as(usize, 1), client.pending.items.len);
+    try std.testing.expectEqualStrings("/tmp/project-a", client.pending.items[0].create);
+
+    a.onCreate(.{ .kind = .create, .status = 201, .body = @constCast("{\"id\":\"s_new\"}") });
+    try std.testing.expect(!a.creating);
+    // create, the sessions refresh, and then the held prompt.
+    try std.testing.expectEqual(@as(usize, 3), client.pending.items.len);
+    try std.testing.expectEqualStrings("hello from the home page", client.pending.items[2].prompt.text);
+}
+
+test "images are staged as base64 and restored when a prompt is rejected" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    a.client = client;
+    a.current.id = "s1";
+    a.current.loaded = true;
+
+    a.attachImageBytes("dot.png", "image/png", "hello");
+    try std.testing.expectEqual(@as(usize, 1), a.attachments.items.len);
+    try std.testing.expectEqualStrings("aGVsbG8=", a.attachments.items[0].data);
+    try std.testing.expect(a.canSend());
+
+    a.submit();
+    try std.testing.expectEqual(@as(usize, 0), a.attachments.items.len);
+    try std.testing.expectEqual(@as(usize, 1), client.pending.items.len);
+    try std.testing.expectEqualStrings("aGVsbG8=", client.pending.items[0].prompt.images[0].data);
+
+    a.onPrompt(.{ .kind = .prompt, .status = 400, .body = @constCast("{\"error\":\"nope\"}") });
+    try std.testing.expectEqual(@as(usize, 1), a.attachments.items.len);
+    try std.testing.expectEqualStrings("aGVsbG8=", a.attachments.items[0].data);
+}
+
+test "attachFile reads a PNG once and frees its buffer safely" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = "/tmp/oi-app-attach-test.png";
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, dir_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "\x89PNG\r\n\x1a\n-fake-bytes");
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, dir_path) catch {};
+
+    const a = try App.init(std.testing.allocator, io, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.attachFile(dir_path);
+    try std.testing.expectEqual(@as(usize, 1), a.attachments.items.len);
+    try std.testing.expectEqualStrings("image/png", a.attachments.items[0].media_type);
+    try std.testing.expectEqualStrings("oi-app-attach-test.png", a.attachments.items[0].name);
+}
+
+test "empty efforts means the model does not reason, null means any" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    const json = "{\"current\":\"m_none\",\"models\":[" ++
+        "{\"id\":\"m_none\",\"name\":\"No Reason\",\"provider\":\"p\",\"connected\":true,\"efforts\":[]}," ++
+        "{\"id\":\"m_any\",\"name\":\"Any\",\"provider\":\"p\",\"connected\":true,\"efforts\":null}]}";
+    a.onModels(.{ .kind = .models, .status = 200, .body = @constCast(json) });
+    try std.testing.expectEqual(@as(usize, 2), a.models.len);
+    try std.testing.expectEqual(@as(usize, 0), a.effortsForCurrent().len);
+    a.chooseModel("m_any");
+    try std.testing.expect(a.effortsForCurrent().len > 0);
 }
 
 test "permission text loses the server's route suffix" {

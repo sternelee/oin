@@ -78,7 +78,7 @@ test "sessions are grouped under their directory" {
     var session: ?ui.Rect = null;
     var website = false;
     for (els.items) |e| {
-        if (std.mem.eql(u8, e.label, "oi-app-demo")) dir = e.rect;
+        if (std.mem.eql(u8, e.label, "app")) dir = e.rect;
         if (std.mem.eql(u8, e.label, "website")) website = true;
         if (std.mem.startsWith(u8, e.label, "Native app client with nanoui")) session = e.rect;
     }
@@ -107,7 +107,7 @@ test "thinking is collapsed with its latest line and opens" {
     };
     try std.testing.expect(!open);
     try std.testing.expect(t.containsText("The composer should stay out of the way"));
-    try t.clickText("Thinking");
+    try t.clickText("Thought");
     t.frame();
     for (a.current.items.items) |item| switch (item) {
         .assistant => |x| {
@@ -430,7 +430,8 @@ test "the sidebar toggle widens the conversation" {
             else => {},
         }
     }
-    try std.testing.expect(widest > 800);
+    // The conversation stays at the web client's readable 48rem column.
+    try std.testing.expect(widest > 500 and widest <= 768);
 }
 
 test "the model picker opens and shows the catalog" {
@@ -489,12 +490,12 @@ test "the model filter matches names, providers and ids" {
     try std.testing.expect(a.modelMatches(a.models[0]));
     a.model_search.set("gpt");
     try std.testing.expect(!a.modelMatches(a.models[0]));
-    try std.testing.expect(a.modelMatches(a.models[1]));
+    try std.testing.expect(a.modelMatches(a.models[2]));
     try std.testing.expectEqual(@as(usize, 1), a.modelCount());
     a.model_search.set("openai");
-    try std.testing.expect(a.modelMatches(a.models[1]));
-    a.model_search.set("gemini");
     try std.testing.expect(a.modelMatches(a.models[2]));
+    a.model_search.set("gemini");
+    try std.testing.expect(a.modelMatches(a.models[3]));
 }
 
 test "a filter matches titles without case" {
@@ -510,9 +511,226 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+test "a new session shows the home hero before its first prompt" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    a.client = client;
+
+    a.startDraft("/tmp/project-a");
+    try std.testing.expect(a.drafting);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.frame();
+    try std.testing.expect(t.containsText("What should we build in "));
+    try std.testing.expectEqual(@as(usize, 0), client.pending.items.len);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // Only the hero's centered composer is drawn, never a second one at
+    // the bottom.
+    var els: std.ArrayList(ui.access.Element) = .empty;
+    try ui.access.tree(&t.ctx, arena.allocator(), &els);
+    var fields: usize = 0;
+    for (els.items) |e| if (e.role == .text_field) {
+        fields += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), fields);
+}
+
+test "the home project picker opens below the project button" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.drafting = true;
+    a.show_project_menu = true;
+    a.project_query.set("");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.frame();
+    // First frame records the trigger's rect; build once more with it.
+    t.frame();
+    try std.testing.expect(a.project_btn_rect.y > 100);
+    const r = t.findText("Add project…") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(r.y >= a.project_btn_rect.y + a.project_btn_rect.h);
+}
+
+test "mentions name project files relatively and quote spaces" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    a.home_dir = "/Users/me";
+    try std.testing.expectEqualStrings("@src/main.zig", a.mentionFor("/tmp/oi-app-demo/src/main.zig"));
+    try std.testing.expectEqualStrings("@\"docs/my file.md\"", a.mentionFor("/tmp/oi-app-demo/docs/my file.md"));
+    try std.testing.expectEqualStrings("@~/notes.txt", a.mentionFor("/Users/me/notes.txt"));
+
+    a.composer.set("look at");
+    a.composer_caret = a.composer.text().len;
+    a.mention("/tmp/oi-app-demo/src/main.zig");
+    try std.testing.expectEqualStrings("look at @src/main.zig ", a.composer.text());
+}
+
+test "approvals draw inline above the composer" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    a.permissions = try a.app_arena.allocator().alloc(app_mod.Permission, 1);
+    a.permissions[0] = .{
+        .id = "p1",
+        .session_id = "s_demo_native",
+        .root_id = "s_demo_native",
+        .agent = "oi",
+        .tool = "bash",
+        .summary = "run git status",
+        .command = "git status --short",
+        .diff = "",
+        .rules = &.{"bash:git status"},
+    };
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.1);
+    try std.testing.expect(t.containsText("run git status"));
+    try std.testing.expect(t.containsText("Reject"));
+    try std.testing.expect(t.containsText("Always allow"));
+    try std.testing.expect(t.containsText("Allow"));
+    // The conversation above is still drawn, not covered by a modal.
+    try std.testing.expect(t.containsText("The app is ready to run."));
+}
+
+test "projects fold away in the sidebar" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.1);
+    try std.testing.expect(t.containsText("Polish the docs site"));
+    a.setProjectOpen("/tmp/oi-app-demo/website", false);
+    t.frame();
+    try std.testing.expect(a.projectCollapsed("/tmp/oi-app-demo/website"));
+    try std.testing.expect(!t.containsText("Polish the docs site"));
+    a.setProjectOpen("/tmp/oi-app-demo/website", true);
+    t.frame();
+    try std.testing.expect(t.containsText("Polish the docs site"));
+}
+
+test "tool inputs and compact token counts match the web client" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(),
+        \\{"path":"src/a.zig","old_string":"foo","new_string":"bar"}
+    , .{});
+    defer parsed.deinit();
+    const inp = app_mod.toolInput(arena.allocator(), "edit", parsed.value);
+    try std.testing.expect(inp.diff);
+    try std.testing.expectEqualStrings("src/a.zig", inp.label);
+    try std.testing.expectEqualStrings("-foo\n+bar", inp.text);
+
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("843", app_mod.compactNumber(&buf, 843));
+    try std.testing.expectEqualStrings("1.2k", app_mod.compactNumber(&buf, 1234));
+    try std.testing.expectEqualStrings("18k", app_mod.compactNumber(&buf, 18432));
+}
+
+test "session menu items stack vertically" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    a.session_menu = true;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.1);
+    const export_r = t.findText("Export checkpoint") orelse return error.TestUnexpectedResult;
+    const reload_r = t.findText("Reload") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(reload_r.y > export_r.y + export_r.h - 1);
+    try std.testing.expect(@abs(export_r.x - reload_r.x) <= 1.5);
+}
+
+test "model picker stays bounded and rows keep their height on hover" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // Many providers must not stretch the popup past its 400pt cap.
+    const extra = try a.app_arena.allocator().alloc(app_mod.ModelInfo, 20);
+    for (extra, 0..) |*m, i| {
+        const pid = try std.fmt.allocPrint(a.app_arena.allocator(), "p{d}", .{i});
+        m.* = .{ .id = "m_x", .name = "Model", .provider = pid, .provider_id = pid, .connected = true };
+    }
+    a.models = extra;
+    a.show_models = true;
+    a.model_tab = .{ .provider = "p0" };
+
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.1);
+    var els: std.ArrayList(ui.access.Element) = .empty;
+    try ui.access.tree(&t.ctx, arena.allocator(), &els);
+    var row_rect: ?ui.Rect = null;
+    for (els.items) |e| {
+        if (e.role == .button and std.mem.eql(u8, e.value, "m_x")) {
+            row_rect = e.rect;
+            break;
+        }
+    }
+    const before = row_rect orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f32, 33), before.h);
+    t.moveTo(before.x + before.w / 2, before.y + before.h / 2);
+    t.frame();
+    var els2: std.ArrayList(ui.access.Element) = .empty;
+    try ui.access.tree(&t.ctx, arena.allocator(), &els2);
+    var after: ?ui.Rect = null;
+    for (els2.items) |e| {
+        if (e.role == .button and std.mem.eql(u8, e.value, "m_x")) {
+            after = e.rect;
+            break;
+        }
+    }
+    try std.testing.expectEqual(before.h, after.?.h);
+}
+
+test "composer hint sits below the card, not inside it" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.1);
+    try std.testing.expect(a.composer_y > 0);
+    const hint = t.findText("Enter to send · Shift+Enter for a new line · @path or the clip attaches a file · paste an image") orelse return error.TestUnexpectedResult;
+    // The card's top is composer_y; its height is well under 120pt, so the
+    // hint must start below composer_y + 60 (never tucked inside the box).
+    try std.testing.expect(hint.y > a.composer_y + 70);
+    try std.testing.expect(hint.y + hint.h <= 800);
+}
+
+test "switching sessions drops staged attachments" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
+    defer a.deinit();
+    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    a.client = client;
+    a.current.id = "s1";
+    a.current.loaded = true;
+    a.attachImageBytes("a.png", "image/png", "png");
+    try std.testing.expectEqual(@as(usize, 1), a.attachments.items.len);
+
+    a.startDraft("/tmp/other");
+    try std.testing.expectEqual(@as(usize, 0), a.attachments.items.len);
+
+    a.attachImageBytes("b.png", "image/png", "png");
+    a.sessions = try a.sessions_arena.allocator().dupe(app_mod.SessionInfo, &.{
+        .{ .id = "s2", .title = "Other", .cwd = "/tmp" },
+    });
+    a.selectSession("s2");
+    try std.testing.expectEqual(@as(usize, 0), a.attachments.items.len);
+}
+
 test {
     _ = @import("client.zig");
     _ = @import("jsonx.zig");
     _ = @import("sse.zig");
     _ = @import("app.zig");
+    _ = @import("markdown.zig");
 }
