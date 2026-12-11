@@ -14,6 +14,12 @@ irm https://oi.egoist.dev/install.ps1 | iex
 
 This installs a checksum-verified binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\oi`). Set `OI_VERSION` to pin a release or `OI_INSTALL_DIR` to install elsewhere.
 
+Or with [mise](https://mise.jdx.dev):
+
+```sh
+mise use -g github:egoist/oi
+```
+
 oi updates itself once a day in the background. Run `oi update` to update now, or set `"auto_update": false` to turn it off.
 
 ## First run

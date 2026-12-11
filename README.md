@@ -14,6 +14,12 @@ On Windows:
 irm https://oi.egoist.dev/install.ps1 | iex
 ```
 
+Or with [mise](https://mise.jdx.dev):
+
+```sh
+mise use -g github:egoist/oi
+```
+
 The binary is checksum-verified and updates itself daily (`oi update` to update now).
 
 ## Quick start

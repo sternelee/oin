@@ -6,6 +6,7 @@ import { CopyButton } from "./copy-button"
 const methods = [
   { value: "unix", label: "macOS / Linux", command: `curl -fsSL ${site.url}/install.sh | sh` },
   { value: "windows", label: "Windows", command: `irm ${site.url}/install.ps1 | iex` },
+  { value: "mise", label: "mise", command: "mise use -g github:egoist/oi" },
 ]
 
 export function Install() {
