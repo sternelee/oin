@@ -697,7 +697,16 @@ fn extExtraTools(ptr: *anyopaque, a: Allocator, path: []const Store.Event, who: 
 fn addTools(p: *Plane, a: Allocator, path: []const Store.Event, who: Kernel.SessionRef, list: *json.Value) Allocator.Error!void {
     const sup = mcpFor(p, who);
     const meta = json.parseOrNull(a, meta_tools_schema) orelse return error.OutOfMemory;
-    for (json.items(meta)) |t| try json.push(list, t);
+    for (json.items(meta)) |t| {
+        var item = t;
+        if (std.mem.eql(u8, json.str(item, "name"), "codemode")) {
+            var dbuf: [32]u8 = undefined;
+            const dur = util.humanDuration(&dbuf, p.k.cfg.codemode_ms);
+            const desc = try std.fmt.allocPrint(a, "Run async JS in an isolated sandbox (no fs/net; {d} MB, {s} wall clock incl. tools). Call tools via await tools.read({{path}}), tools.bash({{command}}), tools.call(name, input); returns text or throws. console.log and the return value come back. Use for loops, chaining, or filtering large outputs.", .{ p.k.cfg.codemode_mem_mb, dur });
+            try item.object.put(a, "description", .{ .string = desc });
+        }
+        try json.push(list, item);
+    }
 
     var base: std.ArrayList(*const ToolEntry) = .empty;
     for (p.tools.items) |*t| if (!t.deferred) try base.append(a, t);

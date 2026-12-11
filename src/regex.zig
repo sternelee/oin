@@ -97,6 +97,9 @@ pub const Regex = struct {
     /// When set, a match can only start at a byte in `first`.
     has_first: bool,
     first: [4]u64,
+    /// When 1..=3 bytes are set in `first`, stored here for SIMD scanning.
+    first_small: [3]u8 = .{ 0, 0, 0 },
+    first_small_len: u8 = 0,
 
     /// Parses and compiles `pattern`.
     pub fn compile(gpa: Allocator, pattern: []const u8, opts: Options) CompileError!Regex {
@@ -137,8 +140,26 @@ pub const Regex = struct {
             .has_first = false,
             .first = @splat(0),
         };
-        if (!lit.pure and prefix.items.len == 0)
+        if (!lit.pure and prefix.items.len == 0) {
             re.has_first = try firstBytes(gpa, c.prog.items, p.classes.items, p.ranges.items, &re.first);
+            if (re.has_first) {
+                var cnt: u32 = 0;
+                for (re.first) |w| cnt += @popCount(w);
+                if (cnt >= 1 and cnt <= 3) {
+                    var idx: u8 = 0;
+                    for (re.first, 0..) |w_in, wi| {
+                        var w = w_in;
+                        while (w != 0) {
+                            const bit: u6 = @intCast(@ctz(w));
+                            re.first_small[idx] = @intCast(wi * 64 + bit);
+                            idx += 1;
+                            w &= w - 1;
+                        }
+                    }
+                    re.first_small_len = idx;
+                }
+            }
+        }
 
         re.prog = try c.prog.toOwnedSlice(gpa);
         errdefer gpa.free(re.prog);
@@ -316,8 +337,14 @@ pub const Matcher = struct {
                     if (accel and re.prefix.len != 0) {
                         pos = re.findPrefix(hay, pos) orelse break;
                     } else if (accel and re.has_first) {
-                        while (pos < hay.len and !re.isFirst(hay[pos])) pos += 1;
-                        if (pos == hay.len) break;
+                        if (re.first_small_len == 1) {
+                            pos = std.mem.findScalarPos(u8, hay, pos, re.first_small[0]) orelse break;
+                        } else if (re.first_small_len > 1) {
+                            pos = std.mem.findAnyPos(u8, hay, pos, re.first_small[0..re.first_small_len]) orelse break;
+                        } else {
+                            while (pos < hay.len and !re.isFirst(hay[pos])) pos += 1;
+                            if (pos == hay.len) break;
+                        }
                     }
                     // Drop closure state left from an earlier position.
                     cur.clear();

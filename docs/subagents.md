@@ -11,6 +11,7 @@ Ask for one in plain words ("use an explore agent to find where retries happen")
 | `task` | full instructions; a fresh sub-agent sees nothing else |
 | `description` | 3–6 words shown in the UI |
 | `type` | an agent profile (default `general`) |
+| `effort` | reasoning effort override (`none`..`max`; default: profile or inherit) |
 | `context` | `fresh` (default) or `fork` (start from a copy of the parent's conversation) |
 | `background` | return at once; the report arrives later |
 | `isolation` | `worktree`: work in a separate git worktree |
@@ -18,10 +19,10 @@ Ask for one in plain words ("use an explore agent to find where retries happen")
 | `to` + `task` | send a follow-up to a sub-agent |
 | `to` + `stop: true` | stop a sub-agent |
 
-Several `agent` calls in one step run in parallel. The report ends with a footer showing steps, tokens and cost:
+Several `agent` calls in one step run in parallel. The report ends with a footer showing steps, elapsed time, tokens and cost:
 
 ```
-[agent explore · end_turn · 14 steps · 61k in (48k cached) / 3.2k out · $0.04 · id s_18eca4…]
+[agent explore · end_turn · 14 steps · 18s · 61k in (48k cached) / 3.2k out · $0.04 · id s_18eca4…]
 ```
 
 ## Agent profiles

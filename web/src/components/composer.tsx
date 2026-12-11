@@ -125,7 +125,22 @@ export function Composer(props: {
 
   return (
     <div class="composer">
-      <div class="composer-box" ref={box}>
+      <div
+        class="composer-box"
+        ref={box}
+        onDragOver={(e: DragEvent) => {
+          if (e.dataTransfer?.types.includes("Files")) e.preventDefault()
+        }}
+        onDrop={(e: DragEvent) => {
+          const files = [...(e.dataTransfer?.files ?? [])]
+          if (!files.length) return
+          e.preventDefault()
+          const imgs = files.filter((f) => IMAGE_TYPES.includes(f.type) && f.size <= MAX_IMAGE)
+          const rest = files.filter((f) => !imgs.includes(f))
+          if (imgs.length) addFiles(imgs)
+          if (rest.length) uploadFiles(rest)
+        }}
+      >
         <Show when={uploading().length}>
           <div class="uploads" aria-live="polite">
             <For each={uploading()}>
@@ -168,10 +183,13 @@ export function Composer(props: {
                 onValueChange={(v) => setDraft(v)}
                 onSubmit={() => send()}
                 onPaste={(e: ClipboardEvent) => {
-                  const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/"))
+                  const files = [...(e.clipboardData?.files ?? [])]
                   if (files.length) {
                     e.preventDefault()
-                    addFiles(files)
+                    const imgs = files.filter((f) => IMAGE_TYPES.includes(f.type) && f.size <= MAX_IMAGE)
+                    const rest = files.filter((f) => !imgs.includes(f))
+                    if (imgs.length) addFiles(imgs)
+                    if (rest.length) uploadFiles(rest)
                   }
                 }}
               />

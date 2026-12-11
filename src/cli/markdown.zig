@@ -50,25 +50,66 @@ fn emit(md: *Md, s: []const u8) void {
 }
 
 /// Renders a chunk of streamed text; returns what to print (valid until the
-/// next call).
+/// next call). O(N) — scans lines in-place without shifting the remaining buffer
+/// per newline.
 pub fn feed(md: *Md, text: []const u8) []const u8 {
     md.out.clearRetainingCapacity();
-    md.line.appendSlice(md.gpa, text) catch return text;
-    while (true) {
-        const nl = std.mem.findScalar(u8, md.line.items, '\n') orelse {
-            md.render(false);
-            break;
-        };
-        const rest_len = md.line.items.len - nl - 1;
-        // render the line without its newline, keep the rest after it
-        const all = md.line.items;
-        md.line.items.len = nl;
-        md.render(true);
-        md.endLine();
-        std.mem.copyForwards(u8, all[0..rest_len], all[nl + 1 ..][0..rest_len]);
-        md.line.items.len = rest_len;
+    if (text.len == 0) return md.out.items;
+
+    var rest = text;
+    if (md.line.items.len > 0) {
+        if (std.mem.findScalar(u8, rest, '\n')) |nl| {
+            md.line.appendSlice(md.gpa, rest[0..nl]) catch return text;
+            md.renderSlice(md.line.items, true);
+            md.endLineSlice(md.line.items);
+            md.line.clearRetainingCapacity();
+            rest = rest[nl + 1 ..];
+        } else {
+            md.line.appendSlice(md.gpa, rest) catch return text;
+            md.renderSlice(md.line.items, false);
+            return md.out.items;
+        }
+    }
+
+    // md.line is now empty: render every complete line directly from `rest` (zero copy).
+    while (std.mem.findScalar(u8, rest, '\n')) |nl| {
+        const cur = rest[0..nl];
+        md.renderSlice(cur, true);
+        md.endLineSlice(cur);
+        rest = rest[nl + 1 ..];
+    }
+
+    if (rest.len > 0) {
+        md.line.appendSlice(md.gpa, rest) catch return text;
+        md.renderSlice(md.line.items, false);
     }
     return md.out.items;
+}
+
+/// Renders only complete `\n`-terminated lines from `text` into `md.out` and
+/// returns the rendered ANSI slice along with how many bytes of `text` were
+/// consumed. Used by the TUI for O(N) incremental streaming layout.
+pub fn feedCompleteLines(md: *Md, text: []const u8) struct { ansi: []const u8, consumed: usize } {
+    md.out.clearRetainingCapacity();
+    const last_nl = std.mem.findScalarLast(u8, text, '\n') orelse return .{ .ansi = &.{}, .consumed = 0 };
+    var rest = text[0 .. last_nl + 1];
+    while (std.mem.findScalar(u8, rest, '\n')) |nl| {
+        const cur = rest[0..nl];
+        md.renderSlice(cur, true);
+        md.endLineSlice(cur);
+        rest = rest[nl + 1 ..];
+    }
+    return .{ .ansi = md.out.items, .consumed = last_nl + 1 };
+}
+
+/// Renders a single trailing incomplete line using `md`'s current fence/width
+/// state without mutating `md`. Output is allocated in `a`.
+pub fn renderTrailingLine(md: *const Md, a: Allocator, line: []const u8) Allocator.Error![]const u8 {
+    var tmp: Md = .{ .gpa = a, .fence = md.fence, .width = md.width };
+    try tmp.out.ensureTotalCapacity(a, line.len + 32);
+    tmp.renderSlice(line, true);
+    if (tmp.col) tmp.emit(reset);
+    return tmp.out.items;
 }
 
 pub const Finish = struct {
@@ -80,7 +121,7 @@ pub const Finish = struct {
 /// Renders whatever is held back and resets for the next reply.
 pub fn finish(md: *Md) Finish {
     md.out.clearRetainingCapacity();
-    if (md.line.items.len > 0) md.render(true);
+    if (md.line.items.len > 0) md.renderSlice(md.line.items, true);
     const mid = md.col;
     if (md.col) md.emit(reset);
     md.line.clearRetainingCapacity();
@@ -94,18 +135,27 @@ pub fn finish(md: *Md) Finish {
     return .{ .text = md.out.items, .mid_line = mid };
 }
 
-/// Renders a whole reply at once (the full-screen UI's transcript).
+/// Renders a whole reply at once (the full-screen UI's transcript) in a single
+/// O(N) pass without intermediate copies.
 pub fn renderAll(a: Allocator, text: []const u8, width: usize) Allocator.Error![]const u8 {
     var md: Md = .{ .gpa = a, .width = width };
-    defer md.deinit();
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, md.feed(text));
-    try out.appendSlice(a, md.finish().text);
-    return out.items;
+    defer md.line.deinit(a);
+    try md.out.ensureTotalCapacity(a, text.len + text.len / 4 + 32);
+    var rest = text;
+    while (std.mem.findScalar(u8, rest, '\n')) |nl| {
+        const cur = rest[0..nl];
+        md.renderSlice(cur, true);
+        md.endLineSlice(cur);
+        rest = rest[nl + 1 ..];
+    }
+    if (rest.len > 0) {
+        md.renderSlice(rest, true);
+        if (md.col) md.emit(reset);
+    }
+    return md.out.items;
 }
 
-fn render(md: *Md, final: bool) void {
-    const s = md.line.items;
+fn renderSlice(md: *Md, s: []const u8, final: bool) void {
     if (!md.decided) {
         const c = md.classify(s, final) orelse return;
         md.decided = true;
@@ -208,15 +258,19 @@ fn isWord(ch: u8) bool {
 fn inline_(md: *Md, s: []const u8, final: bool) void {
     var i = md.done;
     while (i < s.len) {
-        const ch = s[i];
         if (md.in_code) {
-            if (ch == '`') {
-                md.in_code = false;
-                md.style();
-            } else md.emit(s[i .. i + 1]);
-            i += 1;
+            const next_tick = std.mem.findScalarPos(u8, s, i, '`') orelse {
+                md.emit(s[i..]);
+                i = s.len;
+                break;
+            };
+            if (next_tick > i) md.emit(s[i..next_tick]);
+            md.in_code = false;
+            md.style();
+            i = next_tick + 1;
             continue;
         }
+        const ch = s[i];
         switch (ch) {
             '`' => {
                 md.in_code = true;
@@ -253,16 +307,17 @@ fn inline_(md: *Md, s: []const u8, final: bool) void {
                 i += 1;
             },
             else => {
-                md.emit(s[i .. i + 1]);
-                i += 1;
+                // Batch contiguous plain text until the next markdown marker.
+                const next_mark = std.mem.findAnyPos(u8, s, i + 1, "`*") orelse s.len;
+                md.emit(s[i..next_mark]);
+                i = next_mark;
             },
         }
     }
     md.done = i;
 }
 
-fn endLine(md: *Md) void {
-    const s = md.line.items;
+fn endLineSlice(md: *Md, s: []const u8) void {
     switch (md.block) {
         .fence_open => {
             md.fence = true;
@@ -301,4 +356,33 @@ test "streamed markdown" {
     for ([_][]const u8{ "Got *", "*it**.\n- item\n# Head", "ing\n" }) |chunk| try out.appendSlice(gpa, md.feed(chunk));
     try out.appendSlice(gpa, md.finish().text);
     try std.testing.expectEqualStrings("\x1b[0mGot \x1b[0m\x1b[1mit\x1b[0m.\x1b[0m\n\x1b[36m•\x1b[0m \x1b[0mitem\x1b[0m\n\x1b[0m\x1b[1;4mHeading\x1b[0m\n", out.items);
+}
+
+test "incremental feedCompleteLines + renderTrailingLine matches renderAll" {
+    const gpa = std.testing.allocator;
+    const sample = "# Title\n\nSome **bold** and `code` text.\n- bullet one\n- bullet *two*\n```zig\nconst x = 1;\n```\n---\nfinal partial **line";
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const want = try Md.renderAll(a, sample, 80);
+
+    var md: Md = .{ .gpa = gpa, .width = 80 };
+    defer md.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    var pos: usize = 0;
+    // Feed in small irregular increments simulating token streaming
+    var end: usize = 5;
+    while (end <= sample.len) : (end = if (end == sample.len) sample.len + 1 else @min(end + 7, sample.len)) {
+        const res = md.feedCompleteLines(sample[pos..end]);
+        if (res.consumed > 0) {
+            try got.appendSlice(gpa, res.ansi);
+            pos += res.consumed;
+        }
+    }
+    if (pos < sample.len) {
+        const tail = try md.renderTrailingLine(a, sample[pos..]);
+        try got.appendSlice(gpa, tail);
+    }
+    try std.testing.expectEqualStrings(want, got.items);
 }

@@ -29,7 +29,7 @@ Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permissi
 | `sandbox` | `off`, `on` (run shell, hooks and stdio MCP servers in the OS sandbox) or `require` (refuse to run them without one); see [Security model](security.md) | `off` |
 | `network` | allow outbound network for shell, MCP, web tools and plugins | `true` |
 | `write_roots` | extra writable directories | |
-| `max_tokens` | output token cap per request | `64000` |
+| `max_tokens` | output token cap per request (`0` = model's own limit, fallback `64000`) | model limit |
 | `max_steps` | steps per turn | `200` |
 | `compact_threshold` | the most input tokens before the conversation is compacted; a model with a smaller context window compacts earlier (see [Context](tools.md#context)) | `400000` |
 | `bash_timeout_ms` | shell command timeout | `120000` |

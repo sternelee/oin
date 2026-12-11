@@ -81,6 +81,31 @@ pub fn humanTokens(buf: []u8, n: i64) []const u8 {
         std.fmt.bufPrint(buf, "{d}", .{n})) catch "?";
 }
 
+/// Human-readable elapsed duration: 450ms, 1.2s, 14s, 2m 15s, 1h 5m.
+pub fn humanDuration(buf: []u8, ms_in: i64) []const u8 {
+    const ms = @max(ms_in, 0);
+    if (ms < 1000) return std.fmt.bufPrint(buf, "{d}ms", .{ms}) catch "?";
+    if (ms < 10_000) {
+        const secs: f64 = @as(f64, @floatFromInt(ms)) / 1000.0;
+        return std.fmt.bufPrint(buf, "{d:.1}s", .{secs}) catch "?";
+    }
+    if (ms < 60_000) return std.fmt.bufPrint(buf, "{d}s", .{@divTrunc(ms, 1000)}) catch "?";
+    if (ms < 3_600_000) {
+        const mins = @divTrunc(ms, 60_000);
+        const secs = @divTrunc(@mod(ms, 60_000), 1000);
+        return (if (secs == 0)
+            std.fmt.bufPrint(buf, "{d}m", .{mins})
+        else
+            std.fmt.bufPrint(buf, "{d}m {d}s", .{ mins, secs })) catch "?";
+    }
+    const hrs = @divTrunc(ms, 3_600_000);
+    const mins = @divTrunc(@mod(ms, 3_600_000), 60_000);
+    return (if (mins == 0)
+        std.fmt.bufPrint(buf, "{d}h", .{hrs})
+    else
+        std.fmt.bufPrint(buf, "{d}h {d}m", .{ hrs, mins })) catch "?";
+}
+
 // ---- paths ------------------------------------------------------------------
 
 pub fn join(a: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
@@ -156,6 +181,19 @@ test truncateMiddle {
     try std.testing.expect(std.mem.find(u8, t, "bytes elided") != null);
     try std.testing.expectEqualStrings("héllo", firstLine("héllo\nworld", 10));
     try std.testing.expectEqualStrings("h", firstLine("héllo", 2));
+}
+
+test humanDuration {
+    const t = std.testing;
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("0ms", humanDuration(&buf, -5));
+    try t.expectEqualStrings("450ms", humanDuration(&buf, 450));
+    try t.expectEqualStrings("1.2s", humanDuration(&buf, 1200));
+    try t.expectEqualStrings("14s", humanDuration(&buf, 14_900));
+    try t.expectEqualStrings("2m", humanDuration(&buf, 120_000));
+    try t.expectEqualStrings("2m 15s", humanDuration(&buf, 135_000));
+    try t.expectEqualStrings("1h", humanDuration(&buf, 3_600_000));
+    try t.expectEqualStrings("1h 5m", humanDuration(&buf, 3_900_000));
 }
 
 /// Byte-order comparison for `std.mem.sort` over strings.

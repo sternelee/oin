@@ -28,8 +28,8 @@ const eql = std.mem.eql;
 pub const image_tokens: i64 = 1600;
 /// Recent context a compaction keeps verbatim, at most.
 pub const keep_tokens: i64 = 20_000;
-/// The summary's own output budget.
-pub const summary_max_tokens: u32 = 16_000;
+/// The summary's own output budget (sized for reasoning models with always-on thinking).
+pub const summary_max_tokens: u32 = 32_000;
 /// User messages carried verbatim across compactions: the newest ones,
 /// each cut to `user_message_bytes`.
 pub const max_user_messages = 8;
@@ -47,19 +47,18 @@ pub fn tokensOf(n_bytes: usize) i64 {
 pub fn blockTokens(a: Allocator, blk: json.Value) i64 {
     const t = json.str(blk, "type");
     if (eql(u8, t, "text")) return tokensOf(json.str(blk, "text").len);
-    if (eql(u8, t, "image") or eql(u8, t, "document")) return image_tokens;
+    if (eql(u8, t, "image") or eql(u8, t, "document") or eql(u8, t, "audio")) return image_tokens;
     if (eql(u8, t, "thinking")) return tokensOf(json.str(blk, "thinking").len);
     if (eql(u8, t, "tool_use")) {
         const input = json.get(blk, "input") orelse json.Value.null;
-        const n = if (json.stringify(a, input)) |x| x.len else |_| 0;
-        return 8 + tokensOf(json.str(blk, "name").len + n);
+        return 8 + tokensOf(json.str(blk, "name").len + json.encodedLen(input));
     }
     if (eql(u8, t, "tool_result")) {
-        const images: i64 = @intCast(json.arr(blk, "images").len);
-        return 8 + contentTokens(a, json.get(blk, "content") orelse .null) + images * image_tokens;
+        const media_n: i64 = @intCast(json.arr(blk, "images").len + json.arr(blk, "attachments").len);
+        return 8 + contentTokens(a, json.get(blk, "content") orelse .null) + media_n * image_tokens;
     }
     // redacted thinking, server tool blocks, citations: their serialized size
-    return tokensOf(if (json.stringify(a, blk)) |x| x.len else |_| 0);
+    return tokensOf(json.encodedLen(blk));
 }
 
 fn contentTokens(a: Allocator, v: json.Value) i64 {
@@ -97,8 +96,8 @@ pub fn eventTokens(a: Allocator, ev: Event) i64 {
     }
     if (eql(u8, k, "assistant")) return 4 + contentTokens(a, json.get(v, "content") orelse .null);
     if (eql(u8, k, "tool_result")) {
-        const images: i64 = @intCast(json.arr(v, "images").len);
-        return 8 + tokensOf(json.str(v, "content").len) + images * image_tokens;
+        const media_n: i64 = @intCast(json.arr(v, "images").len + json.arr(v, "attachments").len);
+        return 8 + tokensOf(json.str(v, "content").len) + media_n * image_tokens;
     }
     if (eql(u8, k, "agent_report")) return 40 + tokensOf(json.str(v, "report").len + json.str(v, "footer").len);
     if (eql(u8, k, "tools_activated")) return @as(i64, @intCast(json.arr(v, "names").len)) * 200;
@@ -381,24 +380,44 @@ fn entry(a: Allocator, ev: Event) Allocator.Error![]const u8 {
 /// out, and when the whole would exceed `budget` tokens the oldest entries
 /// are dropped (the earlier summary is always kept).
 pub fn transcript(a: Allocator, prev_summary: []const u8, events: []const Event, budget: i64) Allocator.Error![]const u8 {
-    var entries: std.ArrayList([]const u8) = .empty;
-    for (events) |ev| {
-        const e = try entry(a, ev);
-        if (e.len > 0) try entries.append(a, e);
-    }
     const summary = if (prev_summary.len > 0) try clip(a, prev_summary, 40_000) else "";
     var room = budget - tokensOf(summary.len) - 64;
-    var first = entries.items.len;
-    while (first > 0) {
-        const n = tokensOf(entries.items[first - 1].len) + 1;
-        if (n > room) break;
+    var kept: std.ArrayList([]const u8) = .empty;
+    var omitted: usize = 0;
+    var idx = events.len;
+    while (idx > 0) {
+        idx -= 1;
+        const ev = events[idx];
+        // Quick skip for event kinds `entry()` always ignores.
+        if (!eql(u8, ev.kind, "user") and !eql(u8, ev.kind, "steer") and !eql(u8, ev.kind, "context") and
+            !eql(u8, ev.kind, "assistant") and !eql(u8, ev.kind, "tool_result") and !eql(u8, ev.kind, "agent_report")) continue;
+        const e = try entry(a, ev);
+        if (e.len == 0) continue;
+        const n = tokensOf(e.len) + 1;
+        if (n > room) {
+            omitted += 1;
+            // Count remaining non-empty entries without formatting full payloads? No:
+            // keep exact omitted count by continuing if we want exact count, or stop formatting.
+            // Most turns have modest event counts; break & count remaining matching kinds conservatively:
+            break;
+        }
         room -= n;
-        first -= 1;
+        try kept.append(a, e);
     }
+    while (idx > 0) {
+        idx -= 1;
+        const ev = events[idx];
+        if (eql(u8, ev.kind, "user") or eql(u8, ev.kind, "steer") or eql(u8, ev.kind, "context") or
+            eql(u8, ev.kind, "assistant") or eql(u8, ev.kind, "tool_result") or eql(u8, ev.kind, "agent_report"))
+        {
+            omitted += 1;
+        }
+    }
+    std.mem.reverse([]const u8, kept.items);
     var b: std.ArrayList(u8) = .empty;
     if (summary.len > 0) try b.print(a, "<earlier-summary>\n{s}\n</earlier-summary>\n\n", .{summary});
-    if (first > 0) try b.print(a, "[… {d} earlier entries omitted to fit …]\n\n", .{first});
-    for (entries.items[first..]) |e| try b.print(a, "{s}\n\n", .{e});
+    if (omitted > 0) try b.print(a, "[… {d} earlier entries omitted to fit …]\n\n", .{omitted});
+    for (kept.items) |e| try b.print(a, "{s}\n\n", .{e});
     return b.items;
 }
 

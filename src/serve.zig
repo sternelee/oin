@@ -264,10 +264,11 @@ pub fn run(k: *Kernel, opts: Options) u8 {
 
     // Main thread: execute kernel commands in order, and pump the kernel
     // in between so turns on any number of sessions advance together.
+    var batch: std.ArrayList(*Cmd) = .empty;
+    defer batch.deinit(gpa);
     while (true) {
         srv.cmd_mu.lockUncancelable(io);
-        var batch = srv.cmds;
-        srv.cmds = .empty;
+        std.mem.swap(std.ArrayList(*Cmd), &batch, &srv.cmds);
         srv.cmd_mu.unlock(io);
         for (batch.items) |cmd| {
             var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -280,8 +281,8 @@ pub fn run(k: *Kernel, opts: Options) u8 {
             // a waited-for prompt answers when its turn ends
             if (!deferred) cmd.done.set(io);
         }
-        batch.deinit(gpa);
-        k.pumpFor(50);
+        batch.clearRetainingCapacity();
+        k.pumpSmart(50);
     }
 }
 
@@ -415,11 +416,20 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
                 }
             }
             var why: []const u8 = "";
-            const blocks = agent.imageBlocks(a, json.arr(v, "images"), &why) catch |e| {
+            var blocks = json.emptyArray(a);
+            const img_blocks = agent.imageBlocks(a, json.arr(v, "images"), &why) catch |e| {
                 cmd.status = 400;
                 cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(if (e == error.Invalid) why else "out of memory")});
                 return false;
             };
+            for (json.items(img_blocks)) |b| try json.push(&blocks, b);
+            const file_blocks = agent.fileBlocks(k, a, json.arr(v, "files"), &why) catch |e| {
+                cmd.status = 400;
+                cmd.result = try std.fmt.allocPrint(gpa, "{{\"error\":{f}}}", .{json.fmtString(if (e == error.Invalid) why else "out of memory")});
+                return false;
+            };
+            for (json.items(file_blocks)) |b| try json.push(&blocks, b);
+            const prompt_blocks: json.Value = if (json.items(blocks).len > 0) blocks else .null;
             // per-turn effort and fast mode (default: the configured ones)
             const effort = json.str(v, "effort");
             if (effort.len > 0) for (config.effort_levels) |l| {
@@ -433,7 +443,7 @@ fn exec(srv: *Server, a: Allocator, cmd: *Cmd) Allocator.Error!bool {
             const wait = json.boolean(v, "wait");
             const run_state = try gpa.create(Running);
             run_state.* = .{ .srv = srv, .cmd = if (wait) cmd else null, .sid = try gpa.dupe(u8, info.id), .model = try model.ref(gpa) };
-            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model, .effort = if (effort.len > 0) effort else null, .fast = fast, .blocks = blocks }, .init(run_state, Running.done)) catch |e| {
+            run_state.turn = agent.startPrompt(k, .{ .sid = info.id, .text = json.str(v, "text"), .model = model, .effort = if (effort.len > 0) effort else null, .fast = fast, .blocks = prompt_blocks }, .init(run_state, Running.done)) catch |e| {
                 gpa.free(run_state.sid);
                 gpa.free(run_state.model);
                 gpa.destroy(run_state);
@@ -645,8 +655,8 @@ fn connection(srv: *Server, stream: net.Stream) void {
     defer arena.deinit();
     const a = arena.allocator();
 
-    var in_buf: [64 * 1024]u8 = undefined;
-    var out_buf: [16 * 1024]u8 = undefined;
+    var in_buf: [16 * 1024]u8 = undefined;
+    var out_buf: [8 * 1024]u8 = undefined;
     var sr = stream.reader(io, &in_buf);
     var sw = stream.writer(io, &out_buf);
     var hs = http.Server.init(&sr.interface, &sw.interface);
@@ -868,7 +878,9 @@ fn route(srv: *Server, a: Allocator, request: *http.Server.Request, req: Req) vo
         if (get and eql(u8, sub, "checkpoint")) return command(srv, request, .{ .kind = .@"export", .sid = sid }, 200);
         if (post and eql(u8, sub, "prompt")) {
             const v = json.parseOrNull(a, req.body) orelse json.emptyObject();
-            if (json.str(v, "text").len == 0) return respondJson(request, 400, "{\"error\":\"text is required\"}");
+            if (json.str(v, "text").len == 0 and json.arr(v, "images").len == 0 and json.arr(v, "files").len == 0) {
+                return respondJson(request, 400, "{\"error\":\"text is required\"}");
+            }
             return command(srv, request, .{ .kind = .prompt, .sid = sid, .arg = req.body }, 200);
         }
         if (post and eql(u8, sub, "cancel")) return command(srv, request, .{ .kind = .cancel, .sid = sid }, 202);
@@ -974,10 +986,10 @@ fn command(srv: *Server, request: *http.Server.Request, cmd_in: Cmd, ok_status: 
 
 const ReadRoute = fn (srv: *Server, s: *Store, a: Allocator, request: *http.Server.Request, sid: []const u8) anyerror!void;
 
-/// Runs a read-only route on its own SQLite connection.
+/// Runs a read-only route on its own lightweight read-only SQLite connection.
 fn withStore(srv: *Server, a: Allocator, request: *http.Server.Request, sid: []const u8, comptime f: ReadRoute) void {
     var msg: [256]u8 = @splat(0);
-    var s = Store.open(srv.io, srv.k.cfg.db_path, &msg) catch {
+    var s = Store.openReadOnly(srv.io, srv.k.cfg.db_path, &msg) catch {
         const body = std.fmt.allocPrint(a, "{{\"error\":{f}}}", .{json.fmtString(std.mem.sliceTo(&msg, 0))}) catch return;
         return respondJson(request, 500, body);
     };
@@ -1221,14 +1233,28 @@ const Subscriber = struct {
     /// Session id prefix ("" = every session).
     filter: []const u8,
 
+    const max_queued_events = 1024;
+
     fn sink(sub: *Subscriber, u: Kernel.Update) void {
         // a session filter also matches its sub-agents' sessions
         if (sub.filter.len > 0 and u.session_id.len > 0 and !std.mem.startsWith(u8, u.session_id, sub.filter) and
             !(u.root_session_id.len > 0 and std.mem.startsWith(u8, u.root_session_id, sub.filter))) return;
-        const data = updateJson(sub.gpa, u) catch return;
-        defer sub.gpa.free(data);
-        const msg = std.fmt.allocPrint(sub.gpa, "event: {s}\ndata: {s}\n\n", .{ u.kind.name(), data }) catch return;
+        // Format the full SSE frame in a single allocation (avoids double-allocating per token).
+        const msg = std.fmt.allocPrint(
+            sub.gpa,
+            "event: {s}\ndata: {{\"session_id\":{f},\"text\":{f},\"tool_id\":{f},\"tool_name\":{f},\"is_error\":{},\"parent_session_id\":{f},\"parent_tool_id\":{f},\"root_session_id\":{f},\"agent\":{f},\"depth\":{d},\"tokens_in\":{d},\"tokens_out\":{d},\"cost_usd\":{d},\"raw\":{f}}}\n\n",
+            .{
+                u.kind.name(),
+                json.fmtString(u.session_id),        json.fmtString(u.text),           json.fmtString(u.tool_id),         json.fmtString(u.tool_name), u.is_error,
+                json.fmtString(u.parent_session_id), json.fmtString(u.parent_tool_id), json.fmtString(u.root_session_id), json.fmtString(u.agent),     u.depth,
+                u.tokens_in,                         u.tokens_out,                     u.cost_usd,                        json.fmtString(u.raw),
+            },
+        ) catch return;
         sub.mu.lockUncancelable(sub.io);
+        if (sub.queue.items.len >= max_queued_events) {
+            // Drop oldest event to keep slow/stalled SSE clients bounded in RAM.
+            sub.gpa.free(sub.queue.orderedRemove(0));
+        }
         sub.queue.append(sub.gpa, msg) catch sub.gpa.free(msg);
         sub.mu.unlock(sub.io);
         sub.cond.signal(sub.io);
@@ -1266,11 +1292,14 @@ fn events(srv: *Server, request: *http.Server.Request, filter: []const u8) void 
     }
     var batch: std.ArrayList([]u8) = .empty;
     defer batch.deinit(srv.gpa);
+    const keepalive_ms: i64 = 15 * std.time.ms_per_s;
     var last = util.monoMs(io);
     while (true) {
         sub.mu.lockUncancelable(io);
         if (sub.queue.items.len == 0) {
-            sub.cond.waitTimeout(io, &sub.mu, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch |e| switch (e) {
+            const elapsed = util.monoMs(io) - last;
+            const wait_ms = @max(keepalive_ms - elapsed, 100);
+            sub.cond.waitTimeout(io, &sub.mu, .{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } }) catch |e| switch (e) {
                 error.Canceled => {
                     sub.mu.unlock(io);
                     return;
@@ -1293,7 +1322,7 @@ fn events(srv: *Server, request: *http.Server.Request, filter: []const u8) void 
         if (n > 0) {
             bw.flush() catch return;
             last = util.monoMs(io);
-        } else if (util.monoMs(io) - last > 15 * std.time.ms_per_s) {
+        } else if (util.monoMs(io) - last >= keepalive_ms) {
             bw.writer.writeAll(": keepalive\n\n") catch return;
             bw.flush() catch return;
             last = util.monoMs(io);
@@ -1366,7 +1395,7 @@ test isLoopbackHost {
 pub const openapi_spec =
     \\{
     \\  "openapi": "3.1.0",
-    \\  "info": {"title": "oi agent harness", "version": "0.1.18", "description": "Local daemon driving the oi session engine. With a token (--token, OI_SERVE_TOKEN, or --host), all routes except /health require Authorization: Bearer <token>; GET /health says whether one is needed. Requests from other websites (Origin) are refused."},
+    \\  "info": {"title": "oi agent harness", "version": "0.1.22", "description": "Local daemon driving the oi session engine. With a token (--token, OI_SERVE_TOKEN, or --host), all routes except /health require Authorization: Bearer <token>; GET /health says whether one is needed. Requests from other websites (Origin) are refused."},
     \\  "servers": [{"url": "http://127.0.0.1:4096"}],
     \\  "components": {
     \\    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
@@ -1389,7 +1418,7 @@ pub const openapi_spec =
     \\    },
     \\    "/session/{id}": {"get": {"summary": "Session with its current branch (root to head)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "session", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/Session"}, {"type": "object", "properties": {"path": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}}}}]}}}}, "404": {"description": "not found"}}}},
     \\    "/session/{id}/tree": {"get": {"summary": "Event tree (text)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "tree", "content": {"text/plain": {}}}}}},
-    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn (slash commands and @-mentions in the text are expanded). Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "reasoning effort for this turn, clamped to what the model accepts; defaults to the configured one"}, "fast": {"type": "boolean", "description": "fast mode (faster output at premium pricing) where the model has it; defaults to the configured setting"}, "wait": {"type": "boolean", "default": false}, "images": {"type": "array", "description": "images sent with the text (PNG, JPEG, GIF, WebP; at most 5 MB each)", "items": {"type": "object", "required": ["media_type", "data"], "properties": {"media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text, unknown model or invalid image"}, "409": {"description": "a turn is already running on this session"}}}},
+    \\    "/session/{id}/prompt": {"post": {"summary": "Start a turn (slash commands and @-mentions in the text are expanded). Returns 202 at once (deltas and turn_end stream on /events); with \"wait\": true it answers when the turn ends. Turns on different sessions run concurrently.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"text": {"type": "string"}, "model": {"type": "string", "description": "provider/model; defaults to the model the session last used"}, "effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "reasoning effort for this turn, clamped to what the model accepts; defaults to the configured one"}, "fast": {"type": "boolean", "description": "fast mode (faster output at premium pricing) where the model has it; defaults to the configured setting"}, "wait": {"type": "boolean", "default": false}, "images": {"type": "array", "description": "images sent with the text (PNG, JPEG, GIF, WebP; at most 5 MB each)", "items": {"type": "object", "required": ["media_type", "data"], "properties": {"media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}, "files": {"type": "array", "description": "any files sent with the text (text, images, PDF, audio, or arbitrary binaries up to 32 MB each)", "items": {"type": "object", "required": ["data"], "properties": {"name": {"type": "string"}, "media_type": {"type": "string"}, "data": {"type": "string", "description": "base64"}}}}}}}}}, "responses": {"202": {"description": "turn started"}, "200": {"description": "turn finished (wait: true)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TurnResult"}}}}, "400": {"description": "missing text, unknown model or invalid attachment"}, "409": {"description": "a turn is already running on this session"}}}},
     \\    "/session/{id}/cancel": {"post": {"summary": "Cancel this session's running turn and the sub-agents it waits on (background sub-agents keep running)", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"202": {"description": "cancelling"}, "409": {"description": "no turn is running"}}}},
     \\    "/session/{id}/children": {"get": {"summary": "The sub-agent sessions this session started", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "children", "content": {"application/json": {"schema": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/components/schemas/Child"}}}}}}}}}},
     \\    "/session/{id}/swarm": {"post": {"summary": "Start a swarm: a temporary parallel session in this working tree and branch. Returns 202 at once, also while a turn runs; several may run at once, and its report joins the conversation when it finishes.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["task"], "properties": {"task": {"type": "string"}}}}}}, "responses": {"202": {"description": "{text, swarms, queued}"}, "400": {"description": "missing task"}, "404": {"description": "no such session"}, "409": {"description": "read-only mode"}}}},

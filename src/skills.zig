@@ -243,12 +243,18 @@ pub const Registry = struct {
             .configured = root.configured,
         }) catch {};
 
+        // Scratch arena for directory entries and SKILL.md bodies so full
+        // markdown files (up to 1 MiB each) aren't retained in r.arena.
+        var dir_scratch: std.heap.ArenaAllocator = .init(k.gpa);
+        defer dir_scratch.deinit();
+        const da = dir_scratch.allocator();
+
         const Entry = struct { name: []const u8, kind: Io.File.Kind };
         var entries: std.ArrayList(Entry) = .empty;
         var it = d.iterate();
         while (it.next(k.io) catch null) |e| {
             if (e.name.len == 0 or e.name[0] == '.') continue;
-            entries.append(a, .{ .name = a.dupe(u8, e.name) catch continue, .kind = e.kind }) catch {};
+            entries.append(da, .{ .name = da.dupe(u8, e.name) catch continue, .kind = e.kind }) catch {};
         }
         std.mem.sort(Entry, entries.items, {}, struct {
             fn lt(_: void, x: Entry, y: Entry) bool {
@@ -256,7 +262,13 @@ pub const Registry = struct {
             }
         }.lt);
 
+        var file_scratch: std.heap.ArenaAllocator = .init(k.gpa);
+        defer file_scratch.deinit();
+
         for (entries.items) |ent| {
+            _ = file_scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+            const fa = file_scratch.allocator();
+
             const kind = if (ent.kind == .unknown) blk: {
                 const lst = d.statFile(k.io, ent.name, .{ .follow_symlinks = false }) catch |stat_err| {
                     const p = util.join(a, &.{ root.path, ent.name }) catch continue;
@@ -272,17 +284,19 @@ pub const Registry = struct {
             } else ent.kind;
 
             if (kind != .directory and kind != .sym_link) continue;
-            const dir = util.join(a, &.{ root.path, ent.name }) catch continue;
+            const dir = util.join(fa, &.{ root.path, ent.name }) catch continue;
             var link_target: []const u8 = "";
 
             if (kind == .sym_link) {
-                link_target = readLinkAlloc(a, k.io, d, ent.name) orelse "";
+                link_target = readLinkAlloc(fa, k.io, d, ent.name) orelse "";
                 const st = d.statFile(k.io, ent.name, .{}) catch |stat_err| {
+                    const dir_p = a.dupe(u8, dir) catch continue;
+                    const lt_p = if (link_target.len > 0) (a.dupe(u8, link_target) catch "") else "";
                     if (isBrokenLinkErr(stat_err)) {
                         r.addIssue(k, .{
                             .kind = .broken_symlink,
-                            .path = dir,
-                            .target = link_target,
+                            .path = dir_p,
+                            .target = lt_p,
                             .detail = if (stat_err == error.SymLinkLoop) "symlink loop" else "target does not exist",
                             .hint = if (root.shared)
                                 "remove the dead symlink, restore its target, or set skills.shared_roots to false"
@@ -292,8 +306,8 @@ pub const Registry = struct {
                     } else {
                         r.addIssue(k, .{
                             .kind = .unreadable,
-                            .path = dir,
-                            .target = link_target,
+                            .path = dir_p,
+                            .target = lt_p,
                             .detail = @errorName(stat_err),
                             .hint = "check permissions on the symlink target",
                         });
@@ -303,21 +317,22 @@ pub const Registry = struct {
                 if (st.kind != .directory) continue;
             }
 
-            const path = util.join(a, &.{ dir, "SKILL.md" }) catch continue;
+            const path = util.join(fa, &.{ dir, "SKILL.md" }) catch continue;
             const skill_lstat = Io.Dir.cwd().statFile(k.io, path, .{ .follow_symlinks = false }) catch |stat_err| {
+                const lt_p = if (link_target.len > 0) (a.dupe(u8, link_target) catch "") else "";
                 if (stat_err == error.FileNotFound) {
                     r.addIssue(k, .{
                         .kind = .missing_skill_md,
-                        .path = dir,
-                        .target = link_target,
+                        .path = a.dupe(u8, dir) catch continue,
+                        .target = lt_p,
                         .detail = "missing SKILL.md",
                         .hint = "add a SKILL.md with name and description frontmatter, or remove the folder",
                     });
                 } else {
                     r.addIssue(k, .{
                         .kind = .unreadable,
-                        .path = if (link_target.len > 0) dir else path,
-                        .target = link_target,
+                        .path = a.dupe(u8, if (link_target.len > 0) dir else path) catch continue,
+                        .target = lt_p,
                         .detail = @errorName(stat_err),
                         .hint = if (link_target.len > 0)
                             "check permissions on the symlink target"
@@ -330,13 +345,15 @@ pub const Registry = struct {
 
             var file_link_target: []const u8 = "";
             if (skill_lstat.kind == .sym_link) {
-                file_link_target = readLinkAlloc(a, k.io, Io.Dir.cwd(), path) orelse "";
+                file_link_target = readLinkAlloc(fa, k.io, Io.Dir.cwd(), path) orelse "";
                 _ = Io.Dir.cwd().statFile(k.io, path, .{}) catch |stat_err| {
+                    const path_p = a.dupe(u8, path) catch continue;
+                    const flt_p = if (file_link_target.len > 0) (a.dupe(u8, file_link_target) catch "") else "";
                     if (isBrokenLinkErr(stat_err)) {
                         r.addIssue(k, .{
                             .kind = .broken_symlink,
-                            .path = path,
-                            .target = file_link_target,
+                            .path = path_p,
+                            .target = flt_p,
                             .detail = if (stat_err == error.SymLinkLoop) "symlink loop" else "target does not exist",
                             .hint = if (root.shared)
                                 "remove or fix the broken SKILL.md symlink, or set skills.shared_roots to false"
@@ -346,8 +363,8 @@ pub const Registry = struct {
                     } else {
                         r.addIssue(k, .{
                             .kind = .unreadable,
-                            .path = path,
-                            .target = file_link_target,
+                            .path = path_p,
+                            .target = flt_p,
                             .detail = @errorName(stat_err),
                             .hint = "check permissions on the SKILL.md symlink target",
                         });
@@ -356,11 +373,11 @@ pub const Registry = struct {
                 };
             }
 
-            const text = Io.Dir.cwd().readFileAlloc(k.io, path, a, .limited(1 << 20)) catch |read_err| {
+            const text = Io.Dir.cwd().readFileAlloc(k.io, path, fa, .limited(1 << 20)) catch |read_err| {
                 r.addIssue(k, .{
                     .kind = .unreadable,
-                    .path = path,
-                    .target = file_link_target,
+                    .path = a.dupe(u8, path) catch continue,
+                    .target = if (file_link_target.len > 0) (a.dupe(u8, file_link_target) catch "") else "",
                     .detail = @errorName(read_err),
                     .hint = switch (read_err) {
                         error.StreamTooLong => "SKILL.md exceeds the 1 MiB size limit",
@@ -371,53 +388,59 @@ pub const Registry = struct {
                 continue;
             };
 
-            const doc = frontmatter.parse(a, text) catch {
+            const doc = frontmatter.parse(fa, text) catch {
+                const path_p = a.dupe(u8, path) catch continue;
                 r.addIssue(k, .{
                     .kind = .unterminated_frontmatter,
-                    .path = path,
+                    .path = path_p,
                     .detail = "unterminated frontmatter",
                     .hint = "add a closing --- line to the YAML frontmatter",
                 });
-                k.emit(.{ .kind = .@"error", .text = std.fmt.allocPrint(a, "skill {s}: unterminated frontmatter", .{path}) catch "invalid skill", .is_error = true });
+                k.emit(.{ .kind = .@"error", .text = std.fmt.allocPrint(fa, "skill {s}: unterminated frontmatter", .{path}) catch "invalid skill", .is_error = true });
                 continue;
             };
             const name = doc.getOr("name", ent.name);
             if (k.cfg.skills.isExcluded(name)) {
-                r.recordExcluded(k, name);
+                r.recordExcluded(k, a.dupe(u8, name) catch continue);
                 continue;
             }
             const desc = doc.getOr("description", "");
             if (!commands.validName(name)) {
                 r.addIssue(k, .{
                     .kind = .invalid_metadata,
-                    .path = path,
+                    .path = a.dupe(u8, path) catch continue,
                     .detail = std.fmt.allocPrint(a, "invalid name \"{s}\"", .{name}) catch "invalid name",
                     .hint = "set a lowercase name using [a-z0-9_:-] in SKILL.md frontmatter",
                 });
-                k.emit(.{ .kind = .@"error", .text = std.fmt.allocPrint(a, "skill {s}: needs a name of [a-z0-9_-] and a description", .{path}) catch "invalid skill", .is_error = true });
+                k.emit(.{ .kind = .@"error", .text = std.fmt.allocPrint(fa, "skill {s}: needs a name of [a-z0-9_-] and a description", .{path}) catch "invalid skill", .is_error = true });
                 continue;
             }
             if (commands.isBuiltin(name)) {
                 r.addIssue(k, .{
                     .kind = .invalid_metadata,
-                    .path = path,
+                    .path = a.dupe(u8, path) catch continue,
                     .detail = std.fmt.allocPrint(a, "reserved name \"{s}\"", .{name}) catch "reserved name",
                     .hint = "choose a name that does not conflict with a built-in command",
                 });
-                k.emit(.{ .kind = .@"error", .text = std.fmt.allocPrint(a, "skill {s}: needs a name of [a-z0-9_-] and a description", .{path}) catch "invalid skill", .is_error = true });
+                k.emit(.{ .kind = .@"error", .text = std.fmt.allocPrint(fa, "skill {s}: needs a name of [a-z0-9_-] and a description", .{path}) catch "invalid skill", .is_error = true });
                 continue;
             }
             if (desc.len == 0) {
                 r.addIssue(k, .{
                     .kind = .invalid_metadata,
-                    .path = path,
+                    .path = a.dupe(u8, path) catch continue,
                     .detail = "missing description",
                     .hint = "add a description field to SKILL.md frontmatter",
                 });
-                k.emit(.{ .kind = .@"error", .text = std.fmt.allocPrint(a, "skill {s}: needs a name of [a-z0-9_-] and a description", .{path}) catch "invalid skill", .is_error = true });
+                k.emit(.{ .kind = .@"error", .text = std.fmt.allocPrint(fa, "skill {s}: needs a name of [a-z0-9_-] and a description", .{path}) catch "invalid skill", .is_error = true });
                 continue;
             }
-            r.put(k, .{ .name = name, .description = util.firstLine(desc, 1024), .dir = dir, .path = path });
+            r.put(k, .{
+                .name = a.dupe(u8, name) catch continue,
+                .description = a.dupe(u8, util.firstLine(desc, 1024)) catch continue,
+                .dir = a.dupe(u8, dir) catch continue,
+                .path = a.dupe(u8, path) catch continue,
+            });
         }
     }
 

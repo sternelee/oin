@@ -248,13 +248,30 @@ pub fn commandMatches(spec_in: []const u8, cmd_in: []const u8) bool {
     return wildcard(spec, cmd);
 }
 
-/// `*` matches anything (including spaces and slashes).
+/// `*` matches anything (including spaces and slashes). Iterative O(n*m) worst-case, O(n+m) typical, O(1) stack.
 fn wildcard(p: []const u8, s: []const u8) bool {
-    const star = std.mem.findScalar(u8, p, '*') orelse return std.mem.eql(u8, p, s);
-    if (!std.mem.startsWith(u8, s, p[0..star])) return false;
-    var i = star;
-    while (i <= s.len) : (i += 1) if (wildcard(p[star + 1 ..], s[i..])) return true;
-    return false;
+    var pi: usize = 0;
+    var si: usize = 0;
+    var star_pi: ?usize = null;
+    var star_si: usize = 0;
+    while (si < s.len) {
+        if (pi < p.len and p[pi] == '*') {
+            while (pi < p.len and p[pi] == '*') pi += 1;
+            star_pi = pi;
+            star_si = si;
+        } else if (pi < p.len and p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if (star_pi) |sp| {
+            star_si += 1;
+            si = star_si;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while (pi < p.len and p[pi] == '*') pi += 1;
+    return pi == p.len;
 }
 
 fn hasSubstitution(cmd: []const u8) bool {

@@ -286,11 +286,20 @@ pub fn fetchTool(a: Allocator, e: Env, input: json.Value) tools.Output {
 
 fn render(a: Allocator, url: []const u8, res: transport.Fetched, input: json.Value) tools.Output {
     const ct = res.content_type;
-    if (std.mem.startsWith(u8, ct, "image/") or media.sniff(res.body) != null) {
-        const img = media.fromBytes(a, res.body) catch |x| return tools.Output.errFmt(a, "{s}: {s}", .{ url, media.describeError(x) });
-        const imgs = a.alloc(media.Image, 1) catch return oom;
-        imgs[0] = img;
-        return .{ .content = std.fmt.allocPrint(a, "URL: {s}\n[{s} image, {d} bytes]", .{ url, img.media_type, res.body.len }) catch "", .images = imgs };
+    if (std.mem.startsWith(u8, ct, "image/") or std.mem.eql(u8, ct, "application/pdf") or std.mem.startsWith(u8, ct, "audio/") or media.sniff(res.body) != null) {
+        if (media.sniff(res.body)) |fmt| {
+            const att = media.mediaFromBytes(a, res.body, util.basename(url)) catch |x| return tools.Output.errFmt(a, "{s}: {s}", .{ url, media.describeError(x) });
+            const list = a.alloc(media.Attachment, 1) catch return oom;
+            list[0] = att;
+            if (fmt.kind() == .image) {
+                return .{ .content = std.fmt.allocPrint(a, "URL: {s}\n[{s} image, {d} bytes]", .{ url, att.media_type, res.body.len }) catch "", .images = list };
+            }
+            const label = if (fmt.kind() == .document) "document" else "audio";
+            return .{ .content = std.fmt.allocPrint(a, "URL: {s}\n[{s} {s}, {d} bytes]", .{ url, att.media_type, label, res.body.len }) catch "", .attachments = list };
+        }
+        if (std.mem.startsWith(u8, ct, "image/")) {
+            return tools.Output.errFmt(a, "{s}: {s}", .{ url, media.describeError(error.NotAnImage) });
+        }
     }
     const is_html = std.mem.eql(u8, ct, "text/html") or std.mem.eql(u8, ct, "application/xhtml+xml") or
         (ct.len == 0 and html.looksLikeHtml(res.body));

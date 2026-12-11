@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
         .name = "oi_c",
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .strip = strip }),
     });
-    addCSources(b, cdeps.root_module);
+    addCSources(b, cdeps.root_module, optimize);
 
     const c = b.addTranslateC(.{
         .root_source_file = b.path("src/c/oi_c.h"),
@@ -97,22 +97,43 @@ fn exists(b: *std.Build, sub_path: []const u8) bool {
     return true;
 }
 
-fn addCSources(b: *std.Build, m: *std.Build.Module) void {
+fn addCSources(b: *std.Build, m: *std.Build.Module, optimize: std.builtin.OptimizeMode) void {
+    const qjs_flags: []const []const u8 = if (optimize == .debug)
+        &.{ "-D_GNU_SOURCE", "-w", "-fno-sanitize=undefined" }
+    else
+        &.{ "-D_GNU_SOURCE", "-DNDEBUG", "-w", "-fno-sanitize=undefined" };
     m.addCSourceFiles(.{
         .root = b.path("third_party/quickjs-ng"),
         .files = &.{ "quickjs.c", "libregexp.c", "libunicode.c", "dtoa.c" },
-        .flags = &.{ "-D_GNU_SOURCE", "-w", "-fno-sanitize=undefined" },
+        .flags = qjs_flags,
     });
+    const sqlite_base = [_][]const u8{
+        "-DSQLITE_THREADSAFE=2",
+        "-DSQLITE_OMIT_LOAD_EXTENSION",
+        "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+        "-DSQLITE_DQS=0",
+        "-DSQLITE_DEFAULT_MEMSTATUS=0",
+        "-DSQLITE_TEMP_STORE=2",
+        "-DSQLITE_USE_ALLOCA",
+        "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+        "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
+        "-DSQLITE_DEFAULT_LOOKASIDE=512,64",
+        "-DSQLITE_OMIT_DEPRECATED",
+        "-DSQLITE_OMIT_SHARED_CACHE",
+        "-DSQLITE_OMIT_PROGRESS_CALLBACK",
+        "-DSQLITE_OMIT_TRACE",
+        "-DSQLITE_OMIT_AUTHORIZATION",
+        "-DSQLITE_OMIT_DECLTYPE",
+        "-DSQLITE_OMIT_COMPLETE",
+        "-DSQLITE_OMIT_TCL_VARIABLE",
+        "-DSQLITE_OMIT_UTF16",
+        "-w",
+        "-fno-sanitize=undefined",
+    };
+    const sqlite_release = sqlite_base ++ [_][]const u8{"-DNDEBUG"};
     m.addCSourceFiles(.{
         .root = b.path("third_party/sqlite"),
         .files = &.{"sqlite3.c"},
-        .flags = &.{
-            "-DSQLITE_THREADSAFE=2",
-            "-DSQLITE_OMIT_LOAD_EXTENSION",
-            "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
-            "-DSQLITE_DQS=0",
-            "-w",
-            "-fno-sanitize=undefined",
-        },
+        .flags = if (optimize == .debug) &sqlite_base else &sqlite_release,
     });
 }

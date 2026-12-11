@@ -14,6 +14,12 @@ irm https://oi.egoist.dev/install.ps1 | iex
 
 This installs a checksum-verified binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\oi`). Set `OI_VERSION` to pin a release or `OI_INSTALL_DIR` to install elsewhere.
 
+Or with [mise](https://mise.jdx.dev):
+
+```sh
+mise use -g github:egoist/oi
+```
+
 oi updates itself once a day in the background. Run `oi update` to update now, or set `"auto_update": false` to turn it off.
 
 ## First run
@@ -41,6 +47,7 @@ In the UI:
 - `@` attaches a file or folder. Ctrl+V pastes an image.
 - Shift+Tab cycles the permission mode. Approval prompts take one key: `y` allow, `a` always allow, `n` deny.
 - Esc twice cancels the running turn. Ctrl+D exits.
+- Ctrl+G opens the swarm panel while `/swarm` workers exist: once for the focused view, twice for the full page, again to close.
 - Alt+Enter or Ctrl+J inserts a newline.
 - Terminals that support it show oi's state (OSC 7501): working, waiting on an approval, done or failed, with one entry per sub-agent. A terminal that sets `OSC7577_TOKEN` can also reopen the session after it restarts (OSC 7577). Quitting with Ctrl+D tells it not to, and `--no-save` suppresses terminal resume reporting.
 

@@ -26,7 +26,7 @@ const usage =
     \\  oi [flags]                      interactive session (full-screen terminal UI)
     \\  oi [flags] -p "prompt"          one-shot: run a turn, print the answer, exit
     \\  oi [flags] --prompt-file <path> one-shot: read the prompt from a file (or - for stdin)
-    \\        [--output-format text|json|stream-json] [--image file ...]
+    \\        [--output-format text|json|stream-json] [--file file ...] [--image file ...]
     \\  oi sessions                     list recent sessions
     \\  oi log [session]                show a session's event tree (● on head path, ◉ head)
     \\  oi rewind <event> [-s session] [--no-files] [--force]
@@ -102,6 +102,7 @@ const Cli = struct {
     prompt_file: ?[]const u8 = null,
     output: OutputFormat = .text,
     images: std.ArrayList([]const u8) = .empty,
+    files: std.ArrayList([]const u8) = .empty,
     session: []const u8 = "",
     session_flag: bool = false,
     cont: bool = false,
@@ -175,6 +176,8 @@ fn parseArgs(arena: Allocator, args: []const []const u8, cfg: *oi.config.Config,
             cli.output = std.meta.stringToEnum(OutputFormat, v) orelse return diag.set("--output-format must be text, json or stream-json", .{});
         } else if (eql(u8, a, "--image")) {
             try cli.images.append(arena, value(args, &i) orelse return diag.set("{s} needs a value", .{a}));
+        } else if (eql(u8, a, "--file")) {
+            try cli.files.append(arena, value(args, &i) orelse return diag.set("{s} needs a value", .{a}));
         } else if (eql(u8, a, "-s") or eql(u8, a, "--session")) {
             cli.session = value(args, &i) orelse return diag.set("{s} needs a value", .{a});
             cli.session_flag = true;
@@ -289,6 +292,18 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
     const args = argv[1..];
     const io = init.io;
     const env = init.environ_map;
+    // Fast-path --help / --version before reading config files from disk.
+    if (args.len == 1) {
+        if (std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "--help")) {
+            try writeStdout(io, usage);
+            return 0;
+        }
+        if (std.mem.eql(u8, args[0], "-v") or std.mem.eql(u8, args[0], "--version")) {
+            var buf: [64]u8 = undefined;
+            try writeStdout(io, try std.fmt.bufPrint(&buf, "oi {s}\n", .{oi.version}));
+            return 0;
+        }
+    }
     var cfg = try oi.config.defaults(arena, io, env);
     var diag: oi.config.Diagnostic = .{};
     oi.config.load(&cfg, arena, io, env, &diag) catch |e| switch (e) {
@@ -323,8 +338,15 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
     update.cleanup(arena, io);
     if (eql(u8, cli.cmd, "update")) return update.command(arena, io, env, cli.rest.items);
 
+    const store_only = eql(u8, cli.cmd, "sessions") or eql(u8, cli.cmd, "log") or eql(u8, cli.cmd, "rewind") or eql(u8, cli.cmd, "checkpoint");
+    const light_cmd = store_only or eql(u8, cli.cmd, "mcp") or eql(u8, cli.cmd, "login") or eql(u8, cli.cmd, "logout") or eql(u8, cli.cmd, "usage");
+    const open_opts: Kernel.OpenOptions = .{
+        .load_catalog_cache = !light_cmd and !eql(u8, cli.cmd, "models"),
+        .load_library = !light_cmd and !eql(u8, cli.cmd, "models"),
+        .resolve_model = !store_only and !eql(u8, cli.cmd, "login") and !eql(u8, cli.cmd, "logout") and !eql(u8, cli.cmd, "usage") and !eql(u8, cli.cmd, "mcp"),
+    };
     var kdiag: Kernel.Diagnostic = .{};
-    const k = Kernel.open(init.gpa, io, env, cfg, &kdiag) catch |e| switch (e) {
+    const k = Kernel.openWith(init.gpa, io, env, cfg, open_opts, &kdiag) catch |e| switch (e) {
         error.OpenFailed => {
             std.debug.print("oi: {s}\n", .{kdiag.message()});
             return 1;
@@ -391,7 +413,9 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
         }
     }
 
-    if (cli.images.items.len > 0 and cli.prompt.len == 0) return fail("--image needs a prompt (-p or --prompt-file)", .{});
+    if ((cli.images.items.len > 0 or cli.files.items.len > 0) and cli.prompt.len == 0) {
+        return fail("{s} needs a prompt (-p or --prompt-file)", .{if (cli.files.items.len > 0) "--file" else "--image"});
+    }
     if (cli.prompt.len > 0) {
         if (sid.len == 0) sid = try k.newSession(arena);
         var blocks = json.emptyArray(arena);
@@ -400,7 +424,12 @@ fn run(init: std.process.Init, arena: Allocator, argv: []const []const u8, resum
             const img = oi.media.fromBytes(arena, bytes) catch |e| return fail("{s}: {s}", .{ path, oi.media.describeError(e) });
             try json.push(&blocks, try oi.media.block(arena, img));
         }
-        var jsink: JsonSink = .{ .io = io, .stream = cli.output == .@"stream-json" };
+        for (cli.files.items) |path| {
+            const blk = oi.agent.attachLocalFile(arena, io, init.environ_map, cfg.cwd, path) catch |e| return fail("cannot attach {s}: {s}", .{ path, @errorName(e) });
+            try json.push(&blocks, blk);
+        }
+        var jsink: JsonSink = .{ .io = io, .gpa = init.gpa, .stream = cli.output == .@"stream-json" };
+        defer jsink.deinit();
         var jsink_id: u32 = 0;
         if (cli.output != .text) {
             // machine-readable output: no human rendering on stdout or stderr
@@ -630,9 +659,17 @@ const LineClient = struct {
         }
         if (q.rules.len > 0) {
             var rb: [512]u8 = undefined;
-            const joined = std.mem.join(k.gpa, ", ", q.rules) catch "";
-            defer k.gpa.free(joined);
-            std.debug.print("{s}(always saves: {s}){s}\n", .{ if (c.tty) "\x1b[2m" else "", std.fmt.bufPrint(&rb, "{s}", .{joined}) catch joined, if (c.tty) "\x1b[0m" else "" });
+            var pos: usize = 0;
+            for (q.rules, 0..) |rule, idx| {
+                if (idx > 0 and pos + 2 <= rb.len) {
+                    @memcpy(rb[pos..][0..2], ", ");
+                    pos += 2;
+                }
+                const n = @min(rule.len, rb.len - pos);
+                @memcpy(rb[pos..][0..n], rule[0..n]);
+                pos += n;
+            }
+            std.debug.print("{s}(always saves: {s}){s}\n", .{ if (c.tty) "\x1b[2m" else "", rb[0..pos], if (c.tty) "\x1b[0m" else "" });
         }
         var ans = c.askTty(q.tool, summary);
         if (ans == .always and q.rules.len == 0) ans = .yes;
@@ -665,25 +702,40 @@ const LineClient = struct {
 /// kernel update (and a final `result` line).
 const JsonSink = struct {
     io: Io,
+    gpa: Allocator,
     stream: bool,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn deinit(js: *JsonSink) void {
+        js.buf.deinit(js.gpa);
+    }
 
     fn sink(js: *JsonSink, u: Kernel.Update) void {
         if (!js.stream) return;
-        var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var b: std.ArrayList(u8) = .empty;
-        b.print(a, "{{\"type\":\"{s}\",\"session_id\":{f}", .{ u.kind.name(), json.fmtString(u.session_id) }) catch return;
-        if (u.text.len > 0) b.print(a, ",\"text\":{f}", .{json.fmtString(u.text)}) catch return;
-        if (u.tool_id.len > 0) b.print(a, ",\"tool_id\":{f}", .{json.fmtString(u.tool_id)}) catch return;
-        if (u.tool_name.len > 0) b.print(a, ",\"tool_name\":{f}", .{json.fmtString(u.tool_name)}) catch return;
-        if (u.raw.len > 0 and u.kind == .tool_call) b.print(a, ",\"input\":{s}", .{if (json.parseOrNull(a, u.raw) != null) u.raw else "{}"}) catch {};
-        if (u.is_error) b.appendSlice(a, ",\"is_error\":true") catch return;
-        if (u.parent_session_id.len > 0) b.print(a, ",\"parent_session_id\":{f},\"agent\":{f}", .{ json.fmtString(u.parent_session_id), json.fmtString(u.agent) }) catch return;
-        if (u.message_id.len > 0) b.print(a, ",\"message_id\":{f}", .{json.fmtString(u.message_id)}) catch return;
-        if (u.kind == .turn_end or u.kind == .agent_end) b.print(a, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}},\"cost_usd\":{d}", .{ u.tokens_in, u.tokens_out, u.cost_usd }) catch return;
-        b.appendSlice(a, "}\n") catch return;
-        writeStdout(js.io, b.items) catch {};
+        if (js.buf.capacity > 256 * 1024) {
+            js.buf.deinit(js.gpa);
+            js.buf = .empty;
+        } else {
+            js.buf.clearRetainingCapacity();
+        }
+        const gpa = js.gpa;
+        js.buf.print(gpa, "{{\"type\":\"{s}\",\"session_id\":{f}", .{ u.kind.name(), json.fmtString(u.session_id) }) catch return;
+        if (u.text.len > 0) js.buf.print(gpa, ",\"text\":{f}", .{json.fmtString(u.text)}) catch return;
+        if (u.tool_id.len > 0) js.buf.print(gpa, ",\"tool_id\":{f}", .{json.fmtString(u.tool_id)}) catch return;
+        if (u.tool_name.len > 0) js.buf.print(gpa, ",\"tool_name\":{f}", .{json.fmtString(u.tool_name)}) catch return;
+        if (u.raw.len > 0 and u.kind == .tool_call) {
+            var sc = std.json.Scanner.initCompleteInput(gpa, u.raw);
+            defer sc.deinit();
+            const valid = (sc.skipValue() catch null) != null and ((sc.next() catch .end_of_document) == .end_of_document);
+            js.buf.print(gpa, ",\"input\":{s}", .{if (valid) u.raw else "{}"}) catch {};
+        }
+        if (u.is_error) js.buf.appendSlice(gpa, ",\"is_error\":true") catch return;
+        if (u.parent_session_id.len > 0) js.buf.print(gpa, ",\"parent_session_id\":{f},\"agent\":{f}", .{ json.fmtString(u.parent_session_id), json.fmtString(u.agent) }) catch return;
+        if (u.message_id.len > 0) js.buf.print(gpa, ",\"message_id\":{f}", .{json.fmtString(u.message_id)}) catch return;
+        if (u.kind == .turn_end or u.kind == .agent_end) js.buf.print(gpa, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}},\"cost_usd\":{d}", .{ u.tokens_in, u.tokens_out, u.cost_usd }) catch return;
+        js.buf.appendSlice(gpa, "}\n") catch return;
+        var w = Io.File.stdout().writerStreaming(js.io, &.{});
+        w.interface.writeAll(js.buf.items) catch {};
     }
 };
 
@@ -796,12 +848,15 @@ test "parseArgs: --prompt-file parsing and conflict checks" {
         var cfg: oi.config.Config = .{ .cwd = "/w", .data_dir = "/d", .db_path = "/d/oi.db" };
         var cli: Cli = .{};
         var diag: ArgDiag = .{};
-        try parseArgs(a, &.{ "--no-save", "--prompt-file", "prompt.txt", "--output-format", "json", "--image", "a.png" }, &cfg, &cli, &diag);
+        try parseArgs(a, &.{ "--no-save", "--prompt-file", "prompt.txt", "--output-format", "json", "--image", "a.png", "--file", "spec.pdf", "--file", "archive.zip" }, &cfg, &cli, &diag);
         try std.testing.expectEqualStrings("prompt.txt", cli.prompt_file.?);
         try std.testing.expect(cfg.no_save);
         try std.testing.expectEqual(OutputFormat.json, cli.output);
         try std.testing.expectEqual(@as(usize, 1), cli.images.items.len);
         try std.testing.expectEqualStrings("a.png", cli.images.items[0]);
+        try std.testing.expectEqual(@as(usize, 2), cli.files.items.len);
+        try std.testing.expectEqualStrings("spec.pdf", cli.files.items[0]);
+        try std.testing.expectEqualStrings("archive.zip", cli.files.items[1]);
     }
 
     // stdin sentinel "-"

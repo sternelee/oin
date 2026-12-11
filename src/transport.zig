@@ -455,7 +455,7 @@ fn watchActivity(io: Io, act: *const Activity, timeouts: StreamTimeouts, cancel:
         const connecting = act.connecting.load(.acquire);
         const limit_ms: u32 = if (connecting) timeouts.connect_ms else timeouts.idle_ms;
         const now = util.monoMs(io);
-        var step: i64 = 50;
+        var step: i64 = 250;
         if (limit_ms > 0) {
             const elapsed = now - act.last_ms.load(.acquire);
             if (elapsed >= @as(i64, limit_ms)) return .timed_out;
@@ -537,7 +537,7 @@ fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header,
     }
     var req = try openRequest(client(k), k.env, .POST, uri, .{
         .redirect_behavior = .unhandled,
-        .keep_alive = false,
+        .keep_alive = true,
         .headers = .{
             .content_type = .{ .override = content_type },
             .authorization = authorization,
@@ -545,8 +545,13 @@ fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header,
         },
         .extra_headers = extra.items,
     });
-    defer req.deinit();
-    if (req.connection) |conn| conn.closing = true;
+    var close_conn = true;
+    defer {
+        if (close_conn) if (req.connection) |conn| {
+            conn.closing = true;
+        };
+        req.deinit();
+    }
     act.connected(k.io);
 
     req.transfer_encoding = .{ .content_length = body.len };
@@ -572,15 +577,17 @@ fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header,
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
-        .zstd => try a.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
-        .deflate, .gzip => try a.alloc(u8, std.compress.flate.max_window_len),
+        .zstd => try k.gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
+        .deflate, .gzip => try k.gpa.alloc(u8, std.compress.flate.max_window_len),
         .compress => return error.UnsupportedCompressionMethod,
     };
+    defer if (decompress_buf.len > 0) k.gpa.free(decompress_buf);
     var transfer_buf: [16 * 1024]u8 = undefined;
     var decompress: http.Decompress = undefined;
     const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
 
-    var parser: sse.Parser = .init(a, handler);
+    var parser: sse.Parser = .init(k.gpa, handler);
+    defer parser.deinit();
     var raw: std.ArrayList(u8) = .empty;
     while (true) {
         if (r.bufferedLen() == 0) {
@@ -591,11 +598,18 @@ fn postInner(k: *Kernel, a: Allocator, url: []const u8, headers: []const Header,
             act.touch(k.io);
         }
         const chunk = r.buffered();
-        if (success) try parser.feed(chunk) else if (raw.items.len < 1 << 20) try raw.appendSlice(a, chunk);
+        if (success) {
+            try parser.feed(chunk);
+            handler.flush();
+        } else if (raw.items.len < 1 << 20) try raw.appendSlice(a, chunk);
         r.tossBuffered();
         if (cancel.requested()) return error.Canceled;
     }
-    if (success) try parser.finish() else out.err_body = raw.items;
+    if (success) {
+        try parser.finish();
+        handler.flush();
+    } else out.err_body = raw.items;
+    close_conn = false;
 }
 
 /// Plain GET into memory (model registry, release manifests).
@@ -642,14 +656,19 @@ fn getInner(k: *Kernel, a: Allocator, url: []const u8) ![]u8 {
     while (true) : (hops += 1) {
         var req = try openRequest(client(k), k.env, .GET, uri, .{
             .redirect_behavior = .unhandled,
-            .keep_alive = false,
+            .keep_alive = true,
             .headers = .{
                 .user_agent = .{ .override = user_agent },
                 .accept_encoding = .{ .override = "gzip, deflate, zstd" },
             },
         });
-        defer req.deinit();
-        if (req.connection) |conn| conn.closing = true;
+        var close_conn = true;
+        defer {
+            if (close_conn) if (req.connection) |conn| {
+                conn.closing = true;
+            };
+            req.deinit();
+        }
         req.accept_encoding[@backingInt(http.ContentEncoding.zstd)] = true;
         try req.sendBodiless();
         var response = try req.receiveHead(&.{});
@@ -669,20 +688,23 @@ fn getInner(k: *Kernel, a: Allocator, url: []const u8) ![]u8 {
 
         const decompress_buf: []u8 = switch (response.head.content_encoding) {
             .identity => &.{},
-            .zstd => try sa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
-            .deflate, .gzip => try sa.alloc(u8, std.compress.flate.max_window_len),
+            .zstd => try k.gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
+            .deflate, .gzip => try k.gpa.alloc(u8, std.compress.flate.max_window_len),
             .compress => return error.UnsupportedCompressionMethod,
         };
+        defer if (decompress_buf.len > 0) k.gpa.free(decompress_buf);
         var transfer_buf: [16 * 1024]u8 = undefined;
         var decompress: http.Decompress = undefined;
         const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
 
         var aw: Io.Writer.Allocating = .init(a);
         errdefer aw.deinit();
-        _ = r.streamRemaining(&aw.writer) catch |e| switch (e) {
+        _ = r.stream(&aw.writer, .limited(64 << 20)) catch |e| switch (e) {
+            error.EndOfStream => {},
             error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
             else => return e,
         };
+        close_conn = false;
         return aw.toOwnedSlice();
     }
 }
@@ -755,7 +777,7 @@ fn fetchInner(k: *Kernel, a: Allocator, opts: FetchOptions) !Fetched {
     }
     var req = try openRequest(client(k), k.env, opts.method, uri, .{
         .redirect_behavior = .unhandled,
-        .keep_alive = false,
+        .keep_alive = true,
         .headers = .{
             .content_type = if (opts.body != null) .{ .override = opts.content_type } else .default,
             .authorization = authorization,
@@ -764,8 +786,13 @@ fn fetchInner(k: *Kernel, a: Allocator, opts: FetchOptions) !Fetched {
         },
         .extra_headers = extra.items,
     });
-    defer req.deinit();
-    if (req.connection) |conn| conn.closing = true;
+    var close_conn = true;
+    defer {
+        if (close_conn) if (req.connection) |conn| {
+            conn.closing = true;
+        };
+        req.deinit();
+    }
     // the header above offers zstd (Cloudflare prefers it); the client
     // rejects any encoding not enabled here
     req.accept_encoding[@backingInt(http.ContentEncoding.zstd)] = true;
@@ -795,10 +822,11 @@ fn fetchInner(k: *Kernel, a: Allocator, opts: FetchOptions) !Fetched {
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
-        .zstd => try a.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
-        .deflate, .gzip => try a.alloc(u8, std.compress.flate.max_window_len),
+        .zstd => try k.gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
+        .deflate, .gzip => try k.gpa.alloc(u8, std.compress.flate.max_window_len),
         .compress => return error.UnsupportedCompressionMethod,
     };
+    defer if (decompress_buf.len > 0) k.gpa.free(decompress_buf);
     var transfer_buf: [16 * 1024]u8 = undefined;
     var decompress: http.Decompress = undefined;
     const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
@@ -820,6 +848,7 @@ fn fetchInner(k: *Kernel, a: Allocator, opts: FetchOptions) !Fetched {
         }
         if (opts.cancel) |c| if (c.requested()) return error.Canceled;
     }
+    if (!out.truncated) close_conn = false;
     out.body = body.items;
     return out;
 }

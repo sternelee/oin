@@ -168,6 +168,16 @@ fn mentions(k: *Kernel, a: Allocator, s: *Scope, text: []const u8, blocks: *json
             try notes.print(a, "{s}@{s} not attached (denied by {s})", .{ if (notes.items.len > 0) "; " else "", m.path, r.text });
             continue;
         };
+        const rel = gate.relToCwd(s.cwd, abs);
+        const st = std.Io.Dir.cwd().statFile(k.io, abs, .{}) catch |e| {
+            try notes.print(a, "{s}@{s} not attached ({s})", .{ if (notes.items.len > 0) "; " else "", m.path, @errorName(e) });
+            continue;
+        };
+        if (st.kind != .directory and st.size > media.max_file_bytes) {
+            count += 1;
+            try json.push(blocks, try media.binaryRefBlock(a, rel, util.basename(abs), media.mimeFromPath(abs), @intCast(st.size)));
+            continue;
+        }
         var input = json.emptyObject();
         try input.object.put(a, "path", .{ .string = abs });
         if (m.from > 0) {
@@ -176,7 +186,20 @@ fn mentions(k: *Kernel, a: Allocator, s: *Scope, text: []const u8, blocks: *json
         }
         const r = tools.read(a, .{ .io = k.io, .env = k.env, .cwd = s.cwd }, input);
         if (r.is_error) {
+            // Non-text binaries (or oversized images) become a lightweight file
+            // reference so the agent can inspect them with tools instead of failing.
+            if (st.kind != .directory and !std.mem.startsWith(u8, r.content, "cannot read ")) {
+                count += 1;
+                try json.push(blocks, try media.binaryRefBlock(a, rel, util.basename(abs), media.mimeFromPath(abs), @intCast(st.size)));
+                continue;
+            }
             try notes.print(a, "{s}@{s} not attached ({s})", .{ if (notes.items.len > 0) "; " else "", m.path, util.firstLine(r.content, 120) });
+            continue;
+        }
+        if (r.images.len > 0 or r.attachments.len > 0) {
+            count += 1;
+            for (r.images) |img| try json.push(blocks, try media.block(a, img));
+            for (r.attachments) |att| try json.push(blocks, try media.block(a, .{ .media_type = att.media_type, .data = att.data, .name = rel }));
             continue;
         }
         if (used + r.content.len > max_mention_bytes) {
@@ -185,13 +208,9 @@ fn mentions(k: *Kernel, a: Allocator, s: *Scope, text: []const u8, blocks: *json
         }
         used += r.content.len;
         count += 1;
-        const rel = gate.relToCwd(s.cwd, abs);
-        for (r.images) |img| try json.push(blocks, try media.block(a, img));
-        if (r.images.len == 0) {
-            const range = if (m.from > 0) try std.fmt.allocPrint(a, " lines=\"{d}-{d}\"", .{ m.from, m.to }) else "";
-            const framed = try gate.taintWrap(a, try std.fmt.allocPrint(a, "file:{s}", .{rel}), r.content);
-            try json.push(blocks, try json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "<attached-file path=\"{s}\"{s}>\n{s}\n</attached-file>", .{ rel, range, framed }) }));
-        }
+        const range = if (m.from > 0) try std.fmt.allocPrint(a, " lines=\"{d}-{d}\"", .{ m.from, m.to }) else "";
+        const framed = try gate.taintWrap(a, try std.fmt.allocPrint(a, "file:{s}", .{rel}), r.content);
+        try json.push(blocks, try json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "<attached-file path=\"{s}\"{s}>\n{s}\n</attached-file>", .{ rel, range, framed }) }));
     }
 }
 

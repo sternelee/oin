@@ -32,7 +32,7 @@ pub fn readImage(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?[]c
             const hex = util.trimSpace(out[start + 4 .. end]);
             const bytes = a.alloc(u8, hex.len / 2) catch return null;
             _ = std.fmt.hexToBytes(bytes, hex[0 .. bytes.len * 2]) catch return null;
-            return if (media.sniff(bytes) != null) bytes else null;
+            return if (media.sniffImage(bytes) != null) bytes else null;
         },
         .windows => {
             const script =
@@ -47,7 +47,7 @@ pub fn readImage(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?[]c
             const n = d.calcSizeForSlice(b64) catch return null;
             const bytes = a.alloc(u8, n) catch return null;
             d.decode(bytes, b64) catch return null;
-            return if (media.sniff(bytes) != null) bytes else null;
+            return if (media.sniffImage(bytes) != null) bytes else null;
         },
         else => {
             if (util.getenv(env, "WAYLAND_DISPLAY").len > 0) {
@@ -55,7 +55,7 @@ pub fn readImage(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?[]c
                     for (preferred) |t| {
                         if (std.mem.find(u8, types, t) == null) continue;
                         if (run(a, io, &.{ "wl-paste", "--no-newline", "--type", t })) |bytes| {
-                            if (media.sniff(bytes) != null) return bytes;
+                            if (media.sniffImage(bytes) != null) return bytes;
                         }
                     }
                 }
@@ -65,7 +65,7 @@ pub fn readImage(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?[]c
                     for (preferred) |t| {
                         if (std.mem.find(u8, types, t) == null) continue;
                         if (run(a, io, &.{ "xclip", "-selection", "clipboard", "-t", t, "-o" })) |bytes| {
-                            if (media.sniff(bytes) != null) return bytes;
+                            if (media.sniffImage(bytes) != null) return bytes;
                         }
                     }
                 }
@@ -78,12 +78,30 @@ pub fn readImage(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?[]c
 /// When pasted text is the path of an image file (as terminals paste a
 /// dragged file: maybe quoted, `file://`, or with `\ ` escapes), its path.
 pub fn imagePath(a: Allocator, io: Io, pasted: []const u8) ?[]const u8 {
+    const p = filePath(a, io, null, pasted) orelse return null;
+    return if (media.hasImageExtension(p)) p else null;
+}
+
+/// When pasted text is the path of a dragged/copied local file (maybe quoted,
+/// `file://`, `~/`, or with `\ ` escapes), its unescaped path. Relative paths
+/// only match images (to avoid hijacking plain pasted words/filenames);
+/// absolute paths match any regular file on disk.
+pub fn filePath(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, pasted: []const u8) ?[]const u8 {
     var p = util.trimSpace(pasted);
     if (p.len == 0 or std.mem.findScalar(u8, p, '\n') != null) return null;
     if (p.len >= 2 and ((p[0] == '\'' and p[p.len - 1] == '\'') or (p[0] == '"' and p[p.len - 1] == '"'))) p = p[1 .. p.len - 1];
-    if (std.mem.startsWith(u8, p, "file://")) p = p["file://".len..];
-    if (!media.hasImageExtension(p)) return null;
-    const unescaped = util.replaceAll(a, util.replaceAll(a, p, "\\ ", " ") catch p, "%20", " ") catch p;
-    if (!util.exists(io, unescaped)) return null;
+    const from_uri = std.mem.startsWith(u8, p, "file://");
+    if (from_uri) p = p["file://".len..];
+    const tilde = std.mem.startsWith(u8, p, "~/");
+    const looks_abs = from_uri or std.fs.path.isAbsolute(p) or tilde;
+    if (!looks_abs and !media.hasImageExtension(p)) return null;
+    var unescaped = util.replaceAll(a, util.replaceAll(a, p, "\\ ", " ") catch p, "%20", " ") catch p;
+    if (tilde) {
+        const home = if (env) |e| util.homeDir(e) else "";
+        if (home.len == 0) return null;
+        unescaped = util.join(a, &.{ home, unescaped[2..] }) catch return null;
+    }
+    const st = Io.Dir.cwd().statFile(io, unescaped, .{}) catch return null;
+    if (st.kind != .file) return null;
     return unescaped;
 }

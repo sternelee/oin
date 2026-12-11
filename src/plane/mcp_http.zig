@@ -129,7 +129,7 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
     const ua = try std.fmt.allocPrint(a, "oi/{s}", .{version});
     var r = try transport.openRequest(&k.http, k.env, req.method, uri, .{
         .redirect_behavior = .unhandled,
-        .keep_alive = false,
+        .keep_alive = true,
         .headers = .{
             .content_type = if (req.body != null) .{ .override = req.content_type } else .omit,
             .authorization = authorization,
@@ -137,8 +137,13 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
         },
         .extra_headers = extra.items,
     });
-    defer r.deinit();
-    if (r.connection) |conn| conn.closing = true;
+    var close_conn = true;
+    defer {
+        if (close_conn) if (r.connection) |conn| {
+            conn.closing = true;
+        };
+        r.deinit();
+    }
     if (req.body) |body| {
         r.transfer_encoding = .{ .content_length = body.len };
         var bw = try r.sendBodyUnflushed(&.{});
@@ -164,14 +169,18 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
         }
     }
     out.headers = kept.items;
-    if (req.method == .HEAD or out.status == 204 or out.status == 304) return;
+    if (req.method == .HEAD or out.status == 204 or out.status == 304) {
+        close_conn = false;
+        return;
+    }
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
-        .zstd => try a.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try a.alloc(u8, std.compress.flate.max_window_len),
+        .zstd => try k.gpa.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try k.gpa.alloc(u8, std.compress.flate.max_window_len),
         .compress => return error.UnsupportedCompressionMethod,
     };
+    defer if (decompress_buf.len > 0) k.gpa.free(decompress_buf);
     var transfer_buf: [16 * 1024]u8 = undefined;
     var decompress: http.Decompress = undefined;
     const body_r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
@@ -179,8 +188,8 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
     const success = out.status >= 200 and out.status < 300;
     const streaming = success and req.events != null and std.ascii.startsWithIgnoreCase(out.content_type, "text/event-stream");
     var stream: StreamState = .{ .events = req.events orelse undefined };
-    var parser: sse.Parser = .init(k.gpa, .init(&stream, StreamState.onEvent));
-    defer parser.deinit();
+    var parser: ?sse.Parser = if (streaming) .init(k.gpa, .init(&stream, StreamState.onEvent)) else null;
+    defer if (parser) |*p| p.deinit();
     var raw: std.ArrayList(u8) = .empty;
     out.stream = streaming;
     while (!stream.stop) {
@@ -192,7 +201,7 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
         }
         const chunk = body_r.buffered();
         if (streaming) {
-            try parser.feed(chunk);
+            try parser.?.feed(chunk);
         } else if (raw.items.len + chunk.len <= req.max_body) {
             try raw.appendSlice(a, chunk);
         } else {
@@ -201,7 +210,8 @@ fn exchangeInner(k: *Kernel, a: Allocator, req: Request, out: *Reply) !void {
         }
         body_r.tossBuffered();
     }
-    if (streaming and !stream.stop) try parser.finish();
+    if (streaming and !stream.stop) try parser.?.finish();
+    if (!stream.stop) close_conn = false;
     out.body = raw.items;
 }
 

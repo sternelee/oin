@@ -49,7 +49,7 @@ pub const TurnResult = struct {
 
 pub const base_prompt =
     \\You are oi, a coding agent working in the user's repository through a terminal harness.
-    \\Work autonomously: inspect the code, make focused changes, and verify them (build, run, test) before you report back. Prefer the edit tool for changes to existing files. Keep the final reply short: what changed, how you verified it, anything left open.
+    \\Work autonomously: inspect the code, make focused changes, and verify them (build, run, test) before you report back. Use edit/write for file changes so diffs can be reviewed and rewound. Keep the final reply short: what changed, how you verified it, anything left open.
 ;
 
 pub const subagent_prompt =
@@ -87,6 +87,114 @@ pub fn imageBlocks(a: Allocator, list: []const json.Value, why: *[]const u8) err
         try json.push(&out, try media.block(a, img));
     }
     return out;
+}
+
+/// Converts a client-supplied file payload (decoded bytes + optional base64)
+/// into a canonical content block:
+///   1. Native media (image, PDF, audio) within inline limits -> canonical media block.
+///   2. UTF-8 text within 1 MB -> framed `<attached-file>` text block.
+///   3. Any other binary or oversized file -> saved privately under
+///      `<data_dir>/uploads` and attached as a `<attached-file ... binary="true" />`
+///      reference so the agent can inspect it with tools.
+pub fn attachBytes(
+    a: Allocator,
+    io: Io,
+    data_dir: []const u8,
+    raw_name: []const u8,
+    declared_mt: []const u8,
+    raw: []const u8,
+    b64_in: ?[]const u8,
+) !json.Value {
+    const name = if (raw_name.len > 0) util.basename(raw_name) else "file";
+    if (media.sniff(raw)) |fmt| {
+        const fits = switch (fmt.kind()) {
+            .image => blk: {
+                if (raw.len > media.max_bytes) break :blk false;
+                if (media.dimensions(fmt, raw)) |sz| if (sz.width > media.max_side or sz.height > media.max_side) break :blk false;
+                break :blk true;
+            },
+            .document, .audio => raw.len <= media.max_file_bytes,
+        };
+        if (fits) {
+            const b64 = if (b64_in) |s| s else try media.encodeBase64(a, raw);
+            return media.block(a, .{ .media_type = fmt.mediaType(), .data = b64, .name = if (raw_name.len > 0) raw_name else "" });
+        }
+    }
+    if (media.isText(raw) and raw.len <= 1 << 20) {
+        const framed = try gate.taintWrap(a, try std.fmt.allocPrint(a, "file:{s}", .{name}), raw);
+        return json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "<attached-file name=\"{s}\">\n{s}\n</attached-file>", .{ name, framed }) });
+    }
+    const saved = try media.saveUpload(a, io, data_dir, name, raw);
+    const mt = if (media.sniff(raw)) |f| f.mediaType() else if (declared_mt.len > 0) media.essence(declared_mt) else media.mimeFromPath(saved.name);
+    return media.binaryRefBlock(a, saved.path, saved.name, mt, raw.len);
+}
+
+/// Canonical content blocks from client-supplied `files`
+/// ([{"name"?, "media_type"|"mimeType"?, "data"}]), accepting any file up to 32 MB.
+pub fn fileBlocks(k: *Kernel, a: Allocator, list: []const json.Value, why: *[]const u8) error{ OutOfMemory, Invalid }!json.Value {
+    if (list.len == 0) return .null;
+    var out = json.emptyArray(a);
+    for (list, 0..) |fv, i| {
+        const b64 = std.mem.trim(u8, json.str(fv, "data"), " \t\r\n");
+        if (b64.len == 0) {
+            why.* = std.fmt.allocPrint(a, "file {d}: data (base64) is required", .{i + 1}) catch "invalid file";
+            return error.Invalid;
+        }
+        const raw = media.decodeBase64(a, b64, media.max_upload_bytes) catch |e| {
+            why.* = std.fmt.allocPrint(a, "file {d}: {s}", .{ i + 1, if (e == error.TooLarge) "file is larger than 32 MB" else "invalid base64 data" }) catch "invalid file";
+            return error.Invalid;
+        };
+        const name = json.strOr(fv, "name", json.str(fv, "filename"));
+        const mt = json.strOr(fv, "media_type", json.str(fv, "mimeType"));
+        const blk = attachBytes(a, k.io, k.cfg.data_dir, name, mt, raw, b64) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                why.* = std.fmt.allocPrint(a, "file {d}: cannot save upload ({s})", .{ i + 1, @errorName(e) }) catch "upload failed";
+                return error.Invalid;
+            },
+        };
+        try json.push(&out, blk);
+    }
+    return out;
+}
+
+/// Attaches any local file (text, image, PDF, audio, directory, or arbitrary
+/// binary) as a canonical content block.
+pub fn attachLocalFile(a: Allocator, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, path_in: []const u8) !json.Value {
+    const abs = try gate.canonicalPath(a, io, env, cwd, path_in);
+    const st = try Io.Dir.cwd().statFile(io, abs, .{});
+    const rel = gate.relToCwd(cwd, abs);
+    if (st.kind == .directory) {
+        var input = json.emptyObject();
+        try input.object.put(a, "path", .{ .string = abs });
+        const r = tools.read(a, .{ .io = io, .env = env, .cwd = cwd }, input);
+        if (r.is_error) return error.AccessDenied;
+        const framed = try gate.taintWrap(a, try std.fmt.allocPrint(a, "file:{s}", .{rel}), r.content);
+        return json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "<attached-file path=\"{s}\">\n{s}\n</attached-file>", .{ rel, framed }) });
+    }
+    const size: usize = @intCast(st.size);
+    if (size > media.max_file_bytes) {
+        return media.binaryRefBlock(a, rel, util.basename(abs), media.mimeFromPath(abs), size);
+    }
+    const data = try Io.Dir.cwd().readFileAlloc(io, abs, a, .limited(media.max_file_bytes));
+    if (media.sniff(data)) |fmt| {
+        if (media.mediaFromBytes(a, data, rel)) |att| {
+            return media.block(a, att);
+        } else |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return media.binaryRefBlock(a, rel, util.basename(abs), fmt.mediaType(), data.len),
+        }
+    }
+    if (media.isText(data) and data.len <= 1 << 20) {
+        var input = json.emptyObject();
+        try input.object.put(a, "path", .{ .string = abs });
+        const r = tools.read(a, .{ .io = io, .env = env, .cwd = cwd }, input);
+        if (!r.is_error and r.content.len <= 1 << 20) {
+            const framed = try gate.taintWrap(a, try std.fmt.allocPrint(a, "file:{s}", .{rel}), r.content);
+            return json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "<attached-file path=\"{s}\">\n{s}\n</attached-file>", .{ rel, framed }) });
+        }
+    }
+    return media.binaryRefBlock(a, rel, util.basename(abs), media.mimeFromPath(abs), data.len);
 }
 
 /// Appends a human message and runs the loop until the model ends its
@@ -299,10 +407,10 @@ const MsgBuilder = struct {
         const eql = std.mem.eql;
         for (events) |ev| {
             if (eql(u8, ev.kind, "user") or eql(u8, ev.kind, "steer") or eql(u8, ev.kind, "context")) {
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 try b.push("user", try userBlocks(b.a, v));
             } else if (eql(u8, ev.kind, "assistant")) {
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 if (eql(u8, json.str(v, "stop_reason"), "refusal")) continue; // discard declined partial output
                 const content = try effectiveContent(b.a, json.get(v, "content") orelse .null);
                 if (json.items(content).len == 0) continue;
@@ -322,7 +430,7 @@ const MsgBuilder = struct {
                 }
             } else if (eql(u8, ev.kind, "agent_report")) {
                 // a background sub-agent finished: its report is evidence
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 const source = try std.fmt.allocPrint(b.a, "agent:{s}", .{json.str(v, "agent")});
                 const text = try std.fmt.allocPrint(b.a, "<agent-report id=\"{s}\" agent=\"{s}\" status=\"{s}\" description=\"{s}\">\n{s}\n{s}\n</agent-report>", .{
                     json.str(v, "agent_id"),                                json.str(v, "agent"),  json.str(v, "status"), json.str(v, "description"),
@@ -330,10 +438,10 @@ const MsgBuilder = struct {
                 });
                 try b.push("user", try textBlocks(b.a, text));
             } else if (eql(u8, ev.kind, "tools_activated")) {
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 for (json.arr(v, "names")) |n| if (json.asStr(n)) |s| try b.additions.append(b.a, s);
             } else if (eql(u8, ev.kind, "tool_result")) {
-                const v = json.parseOrNull(b.a, ev.payload) orelse continue;
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 const id = json.str(v, "tool_use_id");
                 const idx = for (b.pending.items, 0..) |p, i| {
                     if (eql(u8, p, id)) break i;
@@ -342,6 +450,7 @@ const MsgBuilder = struct {
                 var blocks = json.emptyArray(b.a);
                 var blk = try resultBlock(b.a, id, json.str(v, "content"), json.boolean(v, "is_error"));
                 if (json.arr(v, "images").len > 0) try blk.object.put(b.a, "images", json.get(v, "images").?);
+                if (json.arr(v, "attachments").len > 0) try blk.object.put(b.a, "attachments", json.get(v, "attachments").?);
                 try json.push(&blocks, blk);
                 try b.push("user", blocks);
             }
@@ -452,9 +561,9 @@ pub const CompactMode = enum {
 pub fn estimateInput(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) i64 {
     if (context.anchored(a, path)) |n| return n;
     const system = systemPrompt(k, a, s) catch "";
-    const tools_json = json.stringify(a, activeTools(k, a, s, path) catch json.emptyArray(a)) catch "";
-    const msgs = buildMessages(a, path) catch return context.tokensOf(system.len + tools_json.len);
-    return context.tokensOf(system.len + tools_json.len) + context.messagesTokens(a, msgs);
+    const tools_len = json.encodedLen(activeTools(k, a, s, path) catch json.emptyArray(a));
+    const msgs = buildMessages(a, path) catch return context.tokensOf(system.len + tools_len);
+    return context.tokensOf(system.len + tools_len) + context.messagesTokens(a, msgs);
 }
 
 /// The context's size for clients (no system prompt or tools when no
@@ -474,6 +583,14 @@ pub fn needsCompaction(k: *const Kernel, a: Allocator, s: *const Scope, path: []
     if (estimate < context.limit(k, s.model)) return false;
     const vis = context.visible(path, a);
     return context.minimalCut(path, vis.start) > vis.start;
+}
+
+/// Caps compaction reasoning effort at "medium" so high/xhigh/max turns
+/// don't spend the summary output budget on reasoning alone.
+pub fn compactEffort(effort: []const u8) []const u8 {
+    const eql = std.mem.eql;
+    if (eql(u8, effort, "none") or eql(u8, effort, "minimal") or eql(u8, effort, "low") or eql(u8, effort, "medium")) return effort;
+    return "medium";
 }
 
 /// The summary request. A cached request has the same system prompt, tools
@@ -501,7 +618,7 @@ pub fn compactionRequest(k: *Kernel, a: Allocator, s: *Scope, path: []const Even
         .tools = json.emptyArray(a),
         .max_tokens = context.summary_max_tokens,
         .model = s.model,
-        .effort = s.effort,
+        .effort = compactEffort(s.effort),
         .fast = s.fast,
         .cache_key = s.cache_key,
         .agent = s.agent,
@@ -600,9 +717,9 @@ pub fn systemPrompt(k: *Kernel, a: Allocator, s_in: *Scope) Allocator.Error![]co
 fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
     try w.writeAll(if (s.isRoot()) base_prompt else subagent_prompt);
     try w.writeAll("\n\n" ++ gate.taint_policy);
-    try w.writeAll("\n\nUse grep and glob to search the code; use bash for builds, tests and git.");
+    try w.writeAll("\n\nUse grep/glob to search (respects .gitignore and permissions); bash for builds, tests, git.");
     if (k.ext != null) {
-        try w.writeAll(" Only a few tools are loaded up front. Call tool_search to discover more (web_fetch and web_search, plugin and MCP tools); found tools become callable on your next turn. Use codemode to chain several tool calls, loops, or filtering in one step.");
+        try w.writeAll(" Call tool_search to load more tools (web, plugin, MCP; callable next turn). Use codemode to chain calls, loop, or filter output in one step.");
     }
     // The date is the session's start date, not today's: the system prompt
     // sits at the front of the cached prefix and must not change mid-session.
@@ -626,6 +743,10 @@ fn writeSystemPrompt(k: *Kernel, a: Allocator, w: *Io.Writer, s: *Scope) !void {
     // tell the model when the bash tool isn't plain Unix bash (Windows, OI_SHELL, or sh fallback)
     const sh = platform.shellName(a, k.io, k.env);
     if (builtin.os.tag == .windows or !std.mem.eql(u8, sh, "bash")) try w.print("shell: {s}\n", .{sh});
+    const max_steps = if (s.max_steps > 0) s.max_steps else k.cfg.max_steps;
+    try w.print("limits: max_steps={d}", .{max_steps});
+    if (k.cfg.budget_usd > 0) try w.print(", budget=${d:.2}", .{k.cfg.budget_usd});
+    try w.writeByte('\n');
     try w.writeAll("</env>");
 
     const agents = [_][]const u8{
@@ -660,7 +781,7 @@ fn osName() []const u8 {
 /// refuses what it may not call).
 pub fn activeTools(k: *Kernel, a: Allocator, s: *Scope, path: []const Event) Allocator.Error!json.Value {
     const ps = promptScope(s);
-    var list = json.parse(a, tools.schema) catch return error.OutOfMemory; // the schema is a valid literal
+    var list = try tools.coreSchemas(a, k.cfg.bash_timeout_ms);
     try json.push(&list, json.parse(a, search.grep_schema) catch return error.OutOfMemory);
     try json.push(&list, json.parse(a, search.glob_schema) catch return error.OutOfMemory);
     if (subagent.offered(k, ps)) try json.push(&list, try subagent.toolSchema(k, a));
@@ -692,4 +813,16 @@ test buildMessages {
     const results = json.arr(items[2], "content");
     try std.testing.expectEqual(@as(usize, 2), results.len);
     try std.testing.expect(json.boolean(results[1], "is_error"));
+}
+
+test compactEffort {
+    const t = std.testing;
+    try t.expectEqualStrings("none", compactEffort("none"));
+    try t.expectEqualStrings("minimal", compactEffort("minimal"));
+    try t.expectEqualStrings("low", compactEffort("low"));
+    try t.expectEqualStrings("medium", compactEffort("medium"));
+    try t.expectEqualStrings("medium", compactEffort("high"));
+    try t.expectEqualStrings("medium", compactEffort("xhigh"));
+    try t.expectEqualStrings("medium", compactEffort("max"));
+    try t.expectEqualStrings("medium", compactEffort(""));
 }

@@ -98,7 +98,8 @@ pub const Config = struct {
     effort: []const u8 = "high",
     /// Fast mode (premium-priced faster output) where the model has it.
     fast: bool = false,
-    max_tokens: u32 = 64000,
+    /// Output token cap per request (0 = use the model's max_output, fallback 64000).
+    max_tokens: u32 = 0,
     prompt_cache: PromptCache = .@"5m",
     /// User provider definitions (catalog.applyConfig).
     providers: ?json.Value = null,
@@ -296,11 +297,30 @@ pub fn load(cfg: *Config, arena: Allocator, io: Io, env: *const std.process.Envi
     };
     for (files) |f| {
         const p = f.path;
+        if (f.project_entry) {
+            // projects.json may contain entries for many repositories; parse in a
+            // scratch arena and clone only this cwd's entry into `arena`.
+            var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const sa = scratch.allocator();
+            const data = util.readFile(sa, io, p, 4 << 20) orelse continue;
+            const root = json.parseOrNull(sa, data) orelse return diag.set("{s}: invalid JSON", .{p});
+            const entry = json.get(root, cfg.cwd) orelse continue;
+            const cloned = try json.clone(arena, entry);
+            applyJsonIn(cfg, arena, cloned, f.trusted, cfg.cwd, diag) catch |e| switch (e) {
+                error.InvalidConfig => {
+                    var inner: [512]u8 = undefined;
+                    const m = inner[0..diag.len];
+                    @memcpy(m, diag.message());
+                    return diag.set("{s}: {s}", .{ p, m });
+                },
+                else => |x| return x,
+            };
+            continue;
+        }
         const data = util.readFile(arena, io, p, 4 << 20) orelse continue;
-        var v = json.parseOrNull(arena, data) orelse return diag.set("{s}: invalid JSON", .{p});
-        // projects.json: only this project's entry
-        if (f.project_entry) v = json.get(v, cfg.cwd) orelse continue;
-        applyJsonIn(cfg, arena, v, f.trusted, if (f.project_entry) cfg.cwd else "", diag) catch |e| switch (e) {
+        const v = json.parseOrNull(arena, data) orelse return diag.set("{s}: invalid JSON", .{p});
+        applyJsonIn(cfg, arena, v, f.trusted, "", diag) catch |e| switch (e) {
             error.InvalidConfig => {
                 var inner: [512]u8 = undefined;
                 const m = inner[0..diag.len];

@@ -310,6 +310,7 @@ EOF
 SCRIPT=s3; out=$(run "$W" --yolo --plugin "$ROOT/tests/fixtures/plugins/policy.js" -p "checks" 2>&1); rc=$?
 check "turn completes" '[ $rc -eq 0 ] && grep -q "All checks done" <<<"$out"' "$out"
 check "deferred tool hidden on turn 1" 'python3 -c "import json,sys; sys.exit(\"word_count\" in [t[\"name\"] for t in json.loads(open(\"$T/s3.rec\").readline())[\"tools\"]])"'
+check "codemode tool schema reflects configured limits" 'python3 -c "import json,sys; d=[t[\"description\"] for t in json.loads(open(\"$T/s3.rec\").readline())[\"tools\"] if t[\"name\"]==\"codemode\"][0]; sys.exit(0 if \"64 MB, 1.5s\" in d else 1)"'
 check "tool_search activates it for the next turn" 'sed -n 2p "$T/s3.rec" | grep -q "\"name\":\"word_count\""'
 check "plugin tool runs" 'grep -q "4 words" <<<"$out"'
 check "plugin prompt section in system prompt" 'head -1 "$T/s3.rec" | grep -q "House style"'
@@ -400,23 +401,42 @@ first = json.dumps(r[4]["messages"][0])
 assert "SUMMARY: wrote notes." in first and "<files-modified>" in first and "notes.txt" in first, first[:500]
 EOF
 
-# output cut off by max_tokens: continue, with a larger limit
-W="$T/wcut"; mkdir -p "$W"
+# default max_tokens uses the model's max_output (128000 on Opus 5.5);
+# an explicit smaller cap is raised to max_output after a cut-off
+W="$T/wcut"; mkdir -p "$W/.oi"
+mock ct0 <<'EOF'
+{"text":"ok"}
+EOF
+SCRIPT=ct0; out=$(run "$W" --yolo -p "hi" 2>&1)
+python3 - "$T/ct0.rec" <<'EOF' && ok "max_tokens: defaults to the model's max_output and exposes limits in <env>" || bad "default max_tokens / env limits" "$out"
+import json, sys
+r = json.loads(open(sys.argv[1]).readline())
+assert r["max_tokens"] == 128000, r["max_tokens"]
+sys_text = r["system"][0]["text"]
+assert "limits: max_steps=200" in sys_text, sys_text
+bash_tool = [t for t in r["tools"] if t["name"] == "bash"][0]
+assert "default 120000, max 1800000" in bash_tool["input_schema"]["properties"]["timeout_ms"]["description"], bash_tool
+EOF
+echo '{"max_tokens":32000,"max_steps":3,"budget_usd":1.5}' > "$W/.oi/config.json"
 mock ct <<'EOF'
 {"text":"The first half of the answer","stop_reason":"max_tokens"}
 {"tool":"write","input":{"path":"big.txt","content":"partial"},"stop_reason":"max_tokens"}
 {"text":"and the rest."}
 EOF
 SCRIPT=ct; out=$(run "$W" --yolo -p "explain" 2>&1); rc=$?
-python3 - "$T/ct.rec" <<'EOF' && ok "max_tokens: continued with a raised limit; a cut tool call is not run" || bad "max_tokens continuation" "$out"
+python3 - "$T/ct.rec" <<'EOF' && ok "max_tokens: continued with a raised limit; step warning sent before limit" || bad "max_tokens continuation" "$out"
 import json, sys
 r = [json.loads(l) for l in open(sys.argv[1])]
-assert r[0]["max_tokens"] == 64000 and r[1]["max_tokens"] == 128000, [x["max_tokens"] for x in r]
+assert r[0]["max_tokens"] == 32000 and r[1]["max_tokens"] == 128000, [x["max_tokens"] for x in r]
+sys_text = r[0]["system"][0]["text"]
+assert "limits: max_steps=3, budget=$1.50" in sys_text, sys_text
 assert "Continue exactly where it stopped" in json.dumps(r[1]["messages"][-1])
 last = json.dumps(r[2]["messages"][-1])
 assert "not executed: the response reached the output token limit" in last and "Re-issue them in smaller steps" in last, last[:600]
+assert "Step 3 of 3 (1 remaining including this step" in last, last
 EOF
 check "max_tokens: the cut write never ran" '[ $rc -eq 0 ] && [ ! -e "$W/big.txt" ] && grep -q "and the rest." <<<"$out"' "$out"
+rm -f "$W/.oi/config.json"
 
 # three cut-offs in a row stop the turn
 mock c3 <<'EOF'
@@ -713,6 +733,8 @@ mine=[r for r in rows if r.get("name")=="agent" and ("report A" in r["content"] 
 assert ["report A" in mine[0]["content"], "report B" in mine[1]["content"]]==[True,True], mine
 c=mine[0]["content"]
 assert c.startswith('<untrusted-data source="agent:explore">') and "</untrusted-data>\n[agent explore · end_turn" in c, c
+import re
+assert re.search(r"· \d+ steps? · \d+(?:\.\d+)?(?:ms|s|m) · ", c), c
 assert mine[0]["child"].startswith("s_") and mine[0]["usage"]["steps"]>=1
 kids=db.execute("select count(*) from sessions where id in (?,?) and parent_session is not null",(mine[0]["child"],mine[1]["child"])).fetchone()[0]
 assert kids==2, kids
@@ -721,19 +743,20 @@ check "the explore agent cannot write" '[ ! -e "$W/nope.txt" ] && sq "select pay
 check "sub-agent sessions stay out of the session list" '! "$OI" sessions 2>/dev/null | grep -qF "$(sq "select id from sessions where parent_session is not null limit 1")"'
 
 mock sa2 <<'EOF'
-{"tool":"agent","input":{"description":"fork it","task":"Try approach B.","context":"fork"}}
+{"tool":"agent","input":{"description":"fork it","task":"Try approach B.","context":"fork","effort":"low"}}
 {"agent":"general","text":"approach B works"}
 {"text":"ok"}
 EOF
 SCRIPT=sa2; out=$(run "$W" --yolo -p "fork please" 2>&1)
-python3 - "$T/sa2.rec" <<'EOF' && ok "a fork reuses the parent's prefix byte for byte" || bad "a fork reuses the parent's prefix byte for byte"
+python3 - "$T/sa2.rec" <<'EOF' && ok "a fork reuses the parent's prefix byte for byte (with effort + step budget)" || bad "a fork reuses the parent's prefix byte for byte"
 import json,sys
 p,c=[json.loads(l) for l in open(sys.argv[1]).read().splitlines()[:2]]
 assert c["system"]==p["system"] and c["tools"]==p["tools"], "system/tools differ"
+assert c["output_config"]["effort"]=="low", c.get("output_config")
 n=len(p["messages"])
 assert c["messages"][:n]==p["messages"][:n], "history differs"
 last=c["messages"][-1]["content"][0]
-assert last["type"]=="tool_result" and "Try approach B." in json.dumps(last), last
+assert last["type"]=="tool_result" and "Try approach B." in json.dumps(last) and "Step budget: 50 steps." in json.dumps(last), last
 EOF
 
 mock sa3 <<'EOF'
@@ -952,6 +975,31 @@ print(db.execute("select count(*) from sessions where agent='swarm-resolver'").f
 EOF
 )
 check "the late-write rollback leaves one resolver and no worktree" '[ "$resolver_n" = 1 ] && [ "$(cd "$WS6" && git worktree list | wc -l | tr -d " ")" = 1 ]'
+
+# a write after the swarm settled is a plain write: what it read is not a
+# merge base for unrelated later changes (the sharing window is closed)
+WS7="$T/wsw7"; mkdir -p "$WS7"
+(cd "$WS7" && git init -q && git config user.email t@t && git config user.name t && printf 'seed\n' > seed.txt && git add . && git commit -qm init)
+export OI_DB="$T/sw7.db"
+mock sw7 <<'EOF'
+{"tool":"write","input":{"path":"f.txt","content":"one\ntwo\n"}}
+{"text":"made f.txt"}
+{"agent":"swarm","tool":"read","input":{"path":"f.txt"}}
+{"agent":"swarm","text":"read f.txt"}
+{"tool":"bash","input":{"command":"sleep 3"}}
+{"tool":"bash","input":{"command":"printf 'one\nTWO\nthree\n' > f.txt"}}
+{"tool":"write","input":{"path":"f.txt","content":"brand new\n"}}
+{"text":"blind write done"}
+{"text":"woke"}
+EOF
+out=$(cd "$WS7" && printf 'make f.txt\n/swarm read f.txt\ngo\n' | OI_MOCK_SCRIPT="$T/sw7.jsonl" timeout 90 "$OI" --yolo 2>&1); rc=$?
+check "a write after the swarm settled is not merged against its old read" '[ $rc = 0 ] && [ "$(cat "$WS7/f.txt")" = "$(printf "brand new")" ] && ! grep -q "<<<<<<<" "$WS7/f.txt" && ! grep -q "shared workspace" <<<"$out"' "$out"
+check "the settled swarm leaves no resolver and no merge" '[ "$(python3 - "$OI_DB" <<'"'"'EOF'"'"'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+print(db.execute("select count(*) from sessions where agent='"'"'swarm-resolver'"'"'").fetchone()[0])
+EOF
+)" = 0 ]'
 export OI_DB="$OLD_DB"
 
 # ---------------------------------------------------------------------------
@@ -1126,6 +1174,99 @@ check "clicking the scrollbar track scrolls there" 'grep -q "^scrollbar-jumped" 
 check "clicking the status bar mode opens its picker" 'grep -q "^footer-picker" <<<"$out"' "$out"
 check "ctrl+d exits cleanly" 'grep -q "^exit 0" <<<"$out"' "$out"
 check "the picked mode survives a restart" 'grep -q "^restarted-in-auto" <<<"$out" && grep -q "\"permission_mode\": \"auto\"" "$T/config/oi/config.json"' "$out"
+# The swarm panel: with a worker alive (its second read is delayed), the strip
+# above the input box lists it; ctrl+g focuses it (the detail box tails its
+# live activity, typing still reaches the composer), a second ctrl+g shows the
+# full page, esc closes the panel. A separate pty run: the block above may
+# leave its child behind on hosts where the exit-path drain blocks.
+mock swui <<'EOF'
+{"agent":"swarm","tool":"read","input":{"path":"notes.txt"}}
+{"agent":"swarm","tool":"read","input":{"path":"notes.txt"},"delay_ms":4000}
+{"agent":"swarm","text":"read it twice"}
+{"text":"PARENT SAW THE REPORT"}
+EOF
+out=$(cd "$W" && OI_MOCK_SCRIPT="$T/swui.jsonl" timeout 60 env -u WAYLAND_DISPLAY -u DISPLAY python3 -I - "$OI" <<'EOF' 2>&1
+import codecs, fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata
+W, H = 100, 30
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1], "--yolo"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
+cells = [[(" ", False)] * W for _ in range(H)]
+cx = cy = 0; pend = ""; dec = codecs.getincrementaldecoder("utf-8")("replace")
+def feed(data):
+    global cx, cy, pend, cells
+    t = pend + dec.decode(data); pend = ""; i = 0
+    while i < len(t):
+        ch = t[i]
+        if t.startswith("\x1b]", i):  # OSC
+            j = t.find("\x07", i)
+            if j < 0: pend = t[i:]; return
+            i = j + 1; continue
+        if ch == "\x1b":
+            m = re.compile(r"\x1b\[([0-9;?<]*)([@-~])").match(t, i)
+            if not m:
+                if len(t) - i < 32: pend = t[i:]; return
+                i += 1; continue
+            ps, f = m.group(1), m.group(2); i = m.end()
+            if f == "H":
+                r, _, c = ps.partition(";"); cy, cx = int(r or 1) - 1, int(c or 1) - 1
+            elif f == "J" and ps == "2":
+                cells = [[(" ", False)] * W for _ in range(H)]
+            continue
+        i += 1
+        if ch in "\r\n" or ord(ch) < 32: continue
+        if 0 <= cy < H and 0 <= cx < W: cells[cy][cx] = (ch, False)
+        cx += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+def screen(): return "\n".join("".join(c for c, _ in row) for row in cells)
+def until(s, t=10):
+    end = time.time() + t
+    while s not in screen() and time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try: feed(os.read(fd, 65536))
+            except OSError: break
+    assert s in screen(), s + "\n" + screen()
+open("notes.txt", "w").write("swarm-tail-marker\n")
+until("type / for commands")
+os.write(fd, b"/swarm read notes.txt\r")
+until("1/1 active · ctrl+g")
+m = re.search(r"swarm (s_\w+) started", screen())
+assert m, screen()
+sid = m.group(1)
+strip = next(r for r in map(lambda row: "".join(c for c, _ in row), cells) if "active · ctrl+g" in r)
+assert sid in strip, strip
+print("swarm-strip-ok")
+os.write(fd, b"\x07")  # ctrl+g: focused
+until("swarm-tail-marker", 20)
+until("ctrl+g full")
+os.write(fd, b"zzz")
+until("zzz")
+os.write(fd, b"\x15")  # ctrl+u clears the draft
+print("swarm-focus-ok")
+os.write(fd, b"\x07")  # ctrl+g: full page
+until("ctrl+g back")  # the full page's status hint
+hdr = re.search(r"swarm s_\w+ · (running|done) · \d+[smh]( · \S+/\S+ tok)?", screen())
+assert hdr and "swarm-tail-marker" in screen(), screen()
+print("swarm-full-ok")
+os.write(fd, b"\x1b")
+until("started")
+print("swarm-esc-ok")
+until("PARENT SAW THE REPORT", 25)
+until("0/1 active", 25)
+os.write(fd, b"\x04")
+while True:
+    try:
+        d = os.read(fd, 65536)
+        if not d: break
+    except OSError:
+        break
+_, status = os.waitpid(pid, 0)
+print("swarm-exit", os.waitstatus_to_exitcode(status))
+EOF
+)
+check "UI: the swarm strip lists a running worker and the ctrl+g hint" 'grep -q "^swarm-strip-ok" <<<"$out"' "$out"
+check "UI: ctrl+g focuses a swarm and tails its live activity, typing still reaches the composer" 'grep -q "^swarm-focus-ok" <<<"$out"' "$out"
+check "UI: a second ctrl+g goes full page and esc returns to the transcript" 'grep -q "^swarm-full-ok" <<<"$out" && grep -q "^swarm-esc-ok" <<<"$out" && grep -q "^swarm-exit 0" <<<"$out"' "$out"
 W="$T/w-model"; mkdir -p "$W"
 out=$(cd "$W" && printf '/model deepseek/deepseek-v4-pro\n/effort max\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1 \
 	&& printf '/status\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1)
@@ -1286,11 +1427,14 @@ printf 'ignored/\n' > "$W/.gitignore"
 printf 'fn hidden() void {}\n' > "$W/ignored/c.zig"
 printf 'notes line one\nnotes line two\n' > "$W/notes.txt"
 echo "$PNG_B64" | base64 -d > "$W/logo.png"
+printf '%%PDF-1.4\n1 0 obj<<>>endobj\n%%%%EOF\n' > "$W/spec.pdf"
+printf 'RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00' > "$W/voice.wav"
+printf 'PK\x03\x04\x00\x00\x00\x00archive' > "$W/bundle.zip"
 mock f1 <<'EOF'
-{"tools":[{"name":"grep","input":{"pattern":"fn \\w+","output_mode":"content"}},{"name":"glob","input":{"pattern":"**/*.zig"}},{"name":"read","input":{"path":"logo.png"}}]}
+{"tools":[{"name":"grep","input":{"pattern":"fn \\w+","output_mode":"content"}},{"name":"glob","input":{"pattern":"**/*.zig"}},{"name":"read","input":{"path":"logo.png"}},{"name":"read","input":{"path":"spec.pdf"}}]}
 {"text":"Seen."}
 EOF
-SCRIPT=f1; out=$(run "$W" --yolo -p "look at @notes.txt:2 and this" --image "$W/logo.png" 2>&1); rc=$?
+SCRIPT=f1; out=$(run "$W" --yolo -p "look at @notes.txt:2 @spec.pdf @voice.wav @bundle.zip and this" --image "$W/logo.png" --file "$W/spec.pdf" --file "$W/bundle.zip" 2>&1); rc=$?
 check "turn with search tools, an image and a mention completes" '[ $rc -eq 0 ]' "$out"
 python3 - "$T/f1.rec" <<'EOF' && ok "grep and glob run natively and respect .gitignore" || bad "grep and glob run natively and respect .gitignore"
 import json,sys
@@ -1301,19 +1445,24 @@ g,gl=text(res[0]),text(res[1])
 assert "src/a.zig:1:fn foo() void {}" in g and "src/sub/b.zig:1:fn bar" in g and "hidden" not in g, g
 assert "src/sub/b.zig" in gl and "src/a.zig" in gl and "ignored" not in gl, gl
 EOF
-python3 - "$T/f1.rec" <<'EOF' && ok "read of an image returns an image block" || bad "read of an image returns an image block"
+python3 - "$T/f1.rec" <<'EOF' && ok "read of an image and PDF returns media blocks" || bad "read of an image and PDF returns media blocks"
 import json,sys
 m=json.loads(open(sys.argv[1]).read().splitlines()[1])["messages"][-1]
 r=[b for b in m["content"] if b["type"]=="tool_result"][2]
+r_pdf=[b for b in m["content"] if b["type"]=="tool_result"][3]
 assert isinstance(r["content"],list) and any(x["type"]=="image" and x["source"]["media_type"]=="image/png" for x in r["content"]), r
+assert isinstance(r_pdf["content"],list) and any(x["type"]=="document" and x["source"]["media_type"]=="application/pdf" for x in r_pdf["content"]), r_pdf
 EOF
-python3 - "$T/f1.rec" <<'EOF' && ok "--image and @file:line reach the first request" || bad "--image and @file:line reach the first request"
+python3 - "$T/f1.rec" <<'EOF' && ok "--image, --file, and @file (text, PDF, audio, arbitrary binary) reach the first request" || bad "--image, --file, and @file reach the first request"
 import json,sys
 m=json.loads(open(sys.argv[1]).readline())["messages"][0]
 types=[b["type"] for b in m["content"]]
-assert "image" in types, types
-att=[b["text"] for b in m["content"] if b["type"]=="text" and "attached-file" in b["text"]][0]
-assert 'path="notes.txt" lines="2-2"' in att and "notes line two" in att and "notes line one" not in att and "untrusted-data" in att, att
+assert "image" in types and "document" in types and "audio" in types, types
+texts=[b["text"] for b in m["content"] if b["type"]=="text"]
+att=[t for t in texts if 'path="notes.txt" lines="2-2"' in t][0]
+assert "notes line two" in att and "notes line one" not in att and "untrusted-data" in att, att
+bins=[t for t in texts if 'path="bundle.zip"' in t and 'binary="true"' in t]
+assert len(bins) >= 2 and 'media_type="application/zip"' in bins[0], texts
 EOF
 cat > "$W/.oi/commands/greet.md" <<'EOF'
 ---
@@ -1483,6 +1632,15 @@ check "auto mode is the default and runs what the reviewer allows" '[ $rc = 0 ] 
 check "the reviewer never sees tool output" '! grep "<transcript>" "$T/r1.rec" | grep -q "42-ran"'
 check "a blocked call does not run and the agent gets the reason" '[ ! -e "$W/blocked-marker" ] && grep -q "blocked by auto-mode review: \[Test Rule\] the marker is off limits" "$T/r1.rec"' "$out"
 check "edits in the workspace skip review; protected files do not" '[ -e "$W/plain.txt" ] && [ -e "$W/.oi/notes.json" ] && [ "$(grep -c "<transcript>" "$T/r1.rec")" = 4 ]' "$(grep -c "<transcript>" "$T/r1.rec")"
+python3 - "$T/r1.rec" <<'EOF' && ok "reviewer stage 2 uses medium effort without scripted <thinking> prompt" || bad "reviewer stage 2 effort/prompt"
+import json, sys
+revs = [json.loads(l) for l in open(sys.argv[1]) if "<transcript>" in l]
+assert len(revs) == 4, len(revs)
+# revs[0] = stage1 allow, revs[1] = stage1 block, revs[2] = stage2 block, revs[3] = stage1 allow
+assert revs[1]["output_config"]["effort"] == "low" and revs[1]["max_tokens"] == 8192, revs[1]
+assert revs[2]["output_config"]["effort"] == "medium" and revs[2]["max_tokens"] == 16000, revs[2]
+assert "<thinking>" not in json.dumps(revs[2]["messages"]), revs[2]["messages"]
+EOF
 mock r2 <<'EOF'
 {"tools":[{"name":"bash","input":{"command":"touch m1"}},{"name":"bash","input":{"command":"touch m2"}},{"name":"bash","input":{"command":"touch m3"}}]}
 {"agent":"reviewer","text":"<block>yes</block><reason>[Test Rule] no markers</reason>"}
@@ -1631,12 +1789,13 @@ mock a1 <<'EOF'
 {"text":"edited"}
 EOF
 out=$(OI_MOCK_SCRIPT="$T/a1.jsonl" OI_MOCK_RECORD="$T/a1.rec" XDG_CONFIG_HOME="$T/config-ask" timeout 30 python3 "$ROOT/tests/acp_features.py" "$OI" "$W" 2>&1)
-check "ACP advertises image prompts and slash commands" 'grep -q "image capability: True" <<<"$out" && grep -q "commands: .*compact.*greet" <<<"$out"' "$out"
-check "ACP image prompts reach the model; bad images are rejected" 'head -1 "$T/a1.rec" | grep -q "\"type\":\"image\"" && grep -q "bad image rejected: image 1: not a PNG" <<<"$out"' "$out"
+check "ACP advertises image/audio prompts and slash commands" 'grep -q "image capability: True" <<<"$out" && grep -q "audio capability: True" <<<"$out" && grep -q "commands: .*compact.*greet" <<<"$out"' "$out"
+check "ACP image, audio, PDF and binary resource prompts reach the model; bad media rejected" 'head -1 "$T/a1.rec" | grep -q "\"type\":\"image\"" && head -1 "$T/a1.rec" | grep -q "\"type\":\"audio\"" && head -1 "$T/a1.rec" | grep -q "\"type\":\"document\"" && head -1 "$T/a1.rec" | grep -q "binary=\\\\\"true\\\\\"" && grep -q "bad image rejected: image 1: not a PNG" <<<"$out" && grep -q "bad audio rejected: audio 1: not a WAV" <<<"$out"' "$out"
 check "ACP approval carries the diff and the rule \"always\" saves" 'grep -q "always: \[.Always allow edit(\*).\] | diff: True" <<<"$out" && [ "$(cat "$W/a.txt")" = "new line" ]' "$out"
 check "always-allow rules are saved outside the repository (projects.json)" 'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert \"edit(*)\" in d[sys.argv[2]][\"permissions\"][\"allow\"]" "$T/config-ask/oi/projects.json" "$W" && [ ! -e "$W/.oi/config.local.json" ]'
 mock a2 <<'EOF'
 {"text":"seen over http"}
+{"text":"files seen over http"}
 EOF
 PORT=$((40000 + RANDOM % 20000))
 (cd "$W" && OI_MOCK_SCRIPT="$T/a2.jsonl" OI_MOCK_RECORD="$T/a2.rec" OI_SERVE_TOKEN=e2etoken timeout 30 "$OI" --yolo serve --port $PORT > "$T/serve2.log" 2>&1) &
@@ -1646,6 +1805,11 @@ B="http://127.0.0.1:$PORT"; A="Authorization: Bearer e2etoken"
 hsid=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 res=$(curl -s -H "$A" -X POST -d "{\"text\":\"look\",\"wait\":true,\"images\":[{\"media_type\":\"image/png\",\"data\":\"$PNG_B64\"}]}" $B/session/$hsid/prompt)
 check "HTTP prompts accept images" 'grep -q "end_turn" <<<"$res" && head -1 "$T/a2.rec" | grep -q "\"type\":\"image\""' "$res"
+PDF_B64="JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKJSVFT0YK"
+WAV_B64="UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA="
+ZIP_B64="UEsDBAoAAAAAAP//AAAAAAAAAAAAAAAAAA=="
+res2=$(curl -s -H "$A" -X POST -d "{\"text\":\"check files\",\"wait\":true,\"files\":[{\"name\":\"spec.pdf\",\"data\":\"$PDF_B64\"},{\"name\":\"note.wav\",\"data\":\"$WAV_B64\"},{\"name\":\"raw.zip\",\"data\":\"$ZIP_B64\"}]}" $B/session/$hsid/prompt)
+check "HTTP prompts accept arbitrary files (PDF, audio, binary)" 'grep -q "end_turn" <<<"$res2" && sed -n 2p "$T/a2.rec" | grep -q "\"type\":\"document\"" && sed -n 2p "$T/a2.rec" | grep -q "\"type\":\"audio\"" && sed -n 2p "$T/a2.rec" | grep -q "binary=\\\\\"true\\\\\""' "$res2"
 check "HTTP rejects a bad image (400)" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d "{\"text\":\"x\",\"images\":[{\"media_type\":\"image/png\",\"data\":\"aGk=\"}]}" $B/session/$hsid/prompt)" = 400 ]'
 check "GET /commands lists slash commands" 'curl -s -H "$A" $B/commands | grep -q "\"name\":\"greet\""'
 kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null

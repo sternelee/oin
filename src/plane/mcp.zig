@@ -534,9 +534,7 @@ pub const Supervisor = struct {
     pub fn lookup(sup: *const Supervisor, k: *Kernel, a: Allocator, full: []const u8, who: Who) ?Store.CatalogRow {
         const n = splitName(full) orelse return null;
         const s = sup.serverFor(n.server, who) orelse return null;
-        const rows = k.store.catalogGet(a, catalogKey(s)) catch return null;
-        for (rows) |r| if (std.mem.eql(u8, r.name, n.tool)) return r;
-        return null;
+        return k.store.catalogGetOne(a, catalogKey(s), n.tool) catch null;
     }
 
     /// What a server's initialize advertised (main thread; strings in `a`).
@@ -621,11 +619,9 @@ pub const Supervisor = struct {
         // Pass cached inputSchema so modern Streamable HTTP can mirror `x-mcp-header` parameters.
         var schema: []const u8 = "";
         if (sup.serverFor(server_name, who)) |s| {
-            const rows = k.store.catalogGet(a, catalogKey(s)) catch &.{};
-            for (rows) |r| if (std.mem.eql(u8, r.name, tool)) {
+            if (k.store.catalogGetOne(a, catalogKey(s), tool) catch null) |r| {
                 schema = r.schema;
-                break;
-            };
+            }
         }
         startOp(sup, k, server_name, who, .call, cont, &.{ tool, text, schema });
     }
@@ -1095,6 +1091,10 @@ fn storeCacheEntry(gpa: Allocator, slot: *?CacheEntry, data: []const u8, ttl_ms:
     slot.* = entry;
 }
 
+const max_resource_cache_entries: usize = 64;
+const max_resource_cache_bytes: usize = 16 * 1024 * 1024;
+const max_resource_cache_entry_bytes: usize = 8 * 1024 * 1024;
+
 fn storeResourceReadCache(s: *Server, gpa: Allocator, uri: []const u8, data: []const u8, ttl_ms: ?i64, scope: []const u8, now_ms: i64, auth_hash: []const u8) void {
     const ttl = ttl_ms orelse return;
     if (ttl <= 0) {
@@ -1104,6 +1104,52 @@ fn storeResourceReadCache(s: *Server, gpa: Allocator, uri: []const u8, data: []c
             v.deinit(gpa);
         }
         return;
+    }
+    if (data.len > max_resource_cache_entry_bytes) return;
+    // Evict expired entries first, then oldest/arbitrary entries until within budget.
+    var total_bytes: usize = 0;
+    {
+        var it = s.resource_read_cache.iterator();
+        while (it.next()) |kv| total_bytes += kv.value_ptr.data.len;
+    }
+    if (s.resource_read_cache.count() >= max_resource_cache_entries or total_bytes + data.len > max_resource_cache_bytes) {
+        // First pass: drop expired entries.
+        var to_drop: [64][]const u8 = undefined;
+        var n_drop: usize = 0;
+        var it = s.resource_read_cache.iterator();
+        while (it.next()) |kv| {
+            if (now_ms >= kv.value_ptr.expires_ms and n_drop < to_drop.len) {
+                to_drop[n_drop] = kv.key_ptr.*;
+                n_drop += 1;
+            }
+        }
+        for (to_drop[0..n_drop]) |k_uri| {
+            if (s.resource_read_cache.fetchRemove(k_uri)) |kv| {
+                total_bytes -|= kv.value.data.len;
+                gpa.free(kv.key);
+                var v = kv.value;
+                v.deinit(gpa);
+            }
+        }
+        // Second pass: if still over budget, drop entries with earliest expiration.
+        while (s.resource_read_cache.count() > 0 and (s.resource_read_cache.count() >= max_resource_cache_entries or total_bytes + data.len > max_resource_cache_bytes)) {
+            var victim: ?[]const u8 = null;
+            var earliest: i64 = std.math.maxInt(i64);
+            var it2 = s.resource_read_cache.iterator();
+            while (it2.next()) |kv| {
+                if (kv.value_ptr.expires_ms < earliest) {
+                    earliest = kv.value_ptr.expires_ms;
+                    victim = kv.key_ptr.*;
+                }
+            }
+            const key = victim orelse break;
+            if (s.resource_read_cache.fetchRemove(key)) |kv| {
+                total_bytes -|= kv.value.data.len;
+                gpa.free(kv.key);
+                var v = kv.value;
+                v.deinit(gpa);
+            } else break;
+        }
     }
     const copy = gpa.dupe(u8, data) catch return;
     var entry: CacheEntry = .{
@@ -2909,8 +2955,13 @@ fn readLine(s: *Server, k: *Kernel, a: Allocator, mr: *Io.File.MultiReader, dead
         if (std.mem.findScalar(u8, s.buf.items, '\n')) |i| {
             const line = a.dupe(u8, s.buf.items[0..i]) catch return null;
             const rest = s.buf.items.len - (i + 1);
-            std.mem.copyForwards(u8, s.buf.items[0..rest], s.buf.items[i + 1 ..]);
-            s.buf.shrinkRetainingCapacity(rest);
+            if (rest == 0 and s.buf.capacity > 256 * 1024) {
+                s.buf.deinit(k.gpa);
+                s.buf = .empty;
+            } else {
+                std.mem.copyForwards(u8, s.buf.items[0..rest], s.buf.items[i + 1 ..]);
+                s.buf.shrinkRetainingCapacity(rest);
+            }
             return line;
         }
         const left = deadline - util.monoMs(io);

@@ -24,6 +24,9 @@ pub const Error = error{ Sqlite, OutOfMemory, NotFound };
 const schema =
     \\PRAGMA journal_mode = WAL;
     \\PRAGMA foreign_keys = ON;
+    \\PRAGMA temp_store = MEMORY;
+    \\PRAGMA cache_size = -1000;
+    \\PRAGMA journal_size_limit = 16777216;
     \\CREATE TABLE IF NOT EXISTS sessions (
     \\  id          TEXT PRIMARY KEY,
     \\  created_ns  INTEGER NOT NULL,
@@ -122,6 +125,15 @@ pub fn open(io: Io, db_path: []const u8, msg: *[256]u8) error{Sqlite}!Store {
     return .{ .db = db, .io = io };
 }
 
+/// Lightweight read-only connection (no schema DDL, WAL switch, or migrations).
+/// Falls back to `open` for in-memory DBs or uninitialized paths.
+pub fn openReadOnly(io: Io, db_path: []const u8, msg: *[256]u8) error{Sqlite}!Store {
+    if (std.mem.eql(u8, db_path, ":memory:")) return open(io, db_path, msg);
+    const db = sqlite.Db.openReadOnly(db_path) catch return open(io, db_path, msg);
+    db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -512;") catch {};
+    return .{ .db = db, .io = io };
+}
+
 /// Schema migrations, keyed on `PRAGMA user_version`.
 fn migrate(db: sqlite.Db) !void {
     var st = try db.prepare("PRAGMA user_version", .{});
@@ -182,6 +194,10 @@ pub fn close(s: *Store) void {
     s.db.close();
 }
 
+pub fn releaseMemory(s: *Store) void {
+    s.db.releaseMemory();
+}
+
 pub fn errmsg(s: *const Store) []const u8 {
     return s.db.errmsg();
 }
@@ -218,15 +234,43 @@ fn readSession(a: Allocator, st: *sqlite.Stmt) Allocator.Error!SessionInfo {
     };
 }
 
-/// Looks a session up by id or id prefix (newest match wins).
+/// Looks a session up by exact id first (O(log N) PK lookup), then by prefix.
 pub fn getSession(s: *Store, a: Allocator, id: []const u8) Error!?SessionInfo {
     if (id.len == 0) return null;
+    {
+        var st = try s.db.prepare(session_cols ++ " WHERE id = ?", .{id});
+        defer st.deinit();
+        if (try st.step()) return try readSession(a, &st);
+    }
     var like_buf: [128]u8 = undefined;
     const like = std.fmt.bufPrint(&like_buf, "{s}%", .{id}) catch return null;
-    var st = try s.db.prepare(session_cols ++ " WHERE id = ? OR id LIKE ? ORDER BY id DESC LIMIT 1", .{ id, like });
+    var st = try s.db.prepare(session_cols ++ " WHERE id LIKE ? ORDER BY id DESC LIMIT 1", .{like});
     defer st.deinit();
     if (!try st.step()) return null;
     return try readSession(a, &st);
+}
+
+pub const SessionHead = struct {
+    id: []const u8,
+    head: []const u8,
+};
+
+/// Fast O(log N) lookup of a session's id and head (no correlated COUNT(*) subquery).
+pub fn getSessionHead(s: *Store, a: Allocator, id: []const u8) Error!?SessionHead {
+    if (id.len == 0) return null;
+    {
+        var st = try s.db.prepare("SELECT id, head FROM sessions WHERE id = ?", .{id});
+        defer st.deinit();
+        if (try st.step()) {
+            return .{ .id = try a.dupe(u8, st.text(0)), .head = try a.dupe(u8, st.text(1)) };
+        }
+    }
+    var like_buf: [128]u8 = undefined;
+    const like = std.fmt.bufPrint(&like_buf, "{s}%", .{id}) catch return null;
+    var st = try s.db.prepare("SELECT id, head FROM sessions WHERE id LIKE ? ORDER BY id DESC LIMIT 1", .{like});
+    defer st.deinit();
+    if (!try st.step()) return null;
+    return .{ .id = try a.dupe(u8, st.text(0)), .head = try a.dupe(u8, st.text(1)) };
 }
 
 /// Most recent root sessions first (sub-agent sessions are listed under
@@ -331,13 +375,22 @@ pub const SetHeadError = Error || error{NotInSession};
 /// Moves the head; "" clears it (the next append starts a new root).
 pub fn setHead(s: *Store, sid: []const u8, head: []const u8) SetHeadError!void {
     if (head.len > 0) {
-        var buf: [4096]u8 = undefined;
-        var fba: std.heap.FixedBufferAllocator = .init(&buf);
-        const ev = (s.getEvent(fba.allocator(), head) catch |e| switch (e) {
-            error.OutOfMemory => null,
-            else => |x| return x,
-        }) orelse return error.NotInSession;
-        if (!std.mem.eql(u8, ev.session_id, sid)) return error.NotInSession;
+        if (head.len < 4) return error.NotInSession;
+        var st = try s.db.prepare("SELECT session_id FROM events WHERE id = ?", .{head});
+        defer st.deinit();
+        if (try st.step()) {
+            if (!std.mem.eql(u8, st.text(0), sid)) return error.NotInSession;
+        } else {
+            // Fall back to prefix/suffix match without loading the payload BLOB.
+            var b1: [128]u8 = undefined;
+            var b2: [128]u8 = undefined;
+            const prefix = std.fmt.bufPrint(&b1, "{s}%", .{head}) catch return error.NotInSession;
+            const suffix = std.fmt.bufPrint(&b2, "%{s}", .{head}) catch return error.NotInSession;
+            var st2 = try s.db.prepare("SELECT session_id FROM events WHERE id LIKE ? OR id LIKE ? ORDER BY id DESC LIMIT 1", .{ prefix, suffix });
+            defer st2.deinit();
+            if (!try st2.step()) return error.NotInSession;
+            if (!std.mem.eql(u8, st2.text(0), sid)) return error.NotInSession;
+        }
     }
     try s.db.run("UPDATE sessions SET head = ? WHERE id = ?", .{ if (head.len > 0) head else null, sid });
 }
@@ -347,7 +400,7 @@ pub fn setHead(s: *Store, sid: []const u8, head: []const u8) SetHeadError!void {
 /// Appends an event as a child of the session head and advances the head,
 /// atomically. Returns the new event (strings in `a`).
 pub fn append(s: *Store, a: Allocator, sid: []const u8, kind: []const u8, payload: []const u8, opts: AppendOptions) Error!Event {
-    const info = (try s.getSession(a, sid)) orelse return error.NotFound;
+    const info = (try s.getSessionHead(a, sid)) orelse return error.NotFound;
     const ev: Event = .{
         .id = try util.newId(a, s.io, "e_"),
         .parent_id = info.head,
@@ -405,14 +458,53 @@ fn readEvent(a: Allocator, st: *sqlite.Stmt) Allocator.Error!Event {
     };
 }
 
-/// Accepts a full id, an id prefix, or the short (random suffix) form shown by `oi log`.
+/// Accepts a full id (O(log N) PK lookup), an id prefix, or the short (random suffix) form shown by `oi log`.
 pub fn getEvent(s: *Store, a: Allocator, id: []const u8) Error!?Event {
     if (id.len < 4) return null;
+    {
+        var st = try s.db.prepare("SELECT " ++ event_cols ++ " FROM events WHERE id = ?", .{id});
+        defer st.deinit();
+        if (try st.step()) return try readEvent(a, &st);
+    }
     var b1: [128]u8 = undefined;
     var b2: [128]u8 = undefined;
     const prefix = std.fmt.bufPrint(&b1, "{s}%", .{id}) catch return null;
     const suffix = std.fmt.bufPrint(&b2, "%{s}", .{id}) catch return null;
-    var st = try s.db.prepare("SELECT " ++ event_cols ++ " FROM events WHERE id = ? OR id LIKE ? OR id LIKE ? ORDER BY id DESC LIMIT 1", .{ id, prefix, suffix });
+    var st = try s.db.prepare("SELECT " ++ event_cols ++ " FROM events WHERE id LIKE ? OR id LIKE ? ORDER BY id DESC LIMIT 1", .{ prefix, suffix });
+    defer st.deinit();
+    if (!try st.step()) return null;
+    return try readEvent(a, &st);
+}
+
+/// Fast O(log N) lookup of an event's timestamp without reading its payload BLOB.
+pub fn eventTimestamp(s: *Store, id: []const u8) Error!?i64 {
+    if (id.len == 0) return null;
+    var st = try s.db.prepare("SELECT ts_ns FROM events WHERE id = ?", .{id});
+    defer st.deinit();
+    if (!try st.step()) return null;
+    return st.int(0);
+}
+
+/// Fast check: true when a session's head event has a parent (> 1 event on path).
+pub fn headHasParent(s: *Store, sid: []const u8) Error!bool {
+    var st = try s.db.prepare(
+        \\SELECT e.parent_id IS NOT NULL FROM sessions s JOIN events e ON e.id = s.head WHERE s.id = ?
+    , .{sid});
+    defer st.deinit();
+    if (!try st.step()) return false;
+    return st.int(0) != 0;
+}
+
+/// Returns the most recent event of `kind` along a session's head path without
+/// loading the entire conversation history into RAM.
+pub fn latestEventOnHeadPath(s: *Store, a: Allocator, sid: []const u8, kind: []const u8) Error!?Event {
+    var st = try s.db.prepare(
+        \\WITH RECURSIVE path(id, depth) AS (
+        \\  SELECT head, 0 FROM sessions WHERE id = ? AND head IS NOT NULL
+        \\  UNION ALL
+        \\  SELECT e.parent_id, p.depth + 1 FROM events e JOIN path p ON e.id = p.id WHERE e.parent_id IS NOT NULL
+        \\) SELECT
+    ++ " " ++ event_cols ++ " FROM events JOIN path USING(id) WHERE events.kind = ? ORDER BY path.depth ASC LIMIT 1", .{ sid, kind });
     defer st.deinit();
     if (!try st.step()) return null;
     return try readEvent(a, &st);
@@ -436,7 +528,7 @@ pub fn path(s: *Store, a: Allocator, leaf: []const u8) Error![]Event {
 
 /// The path to a session's head.
 pub fn headPath(s: *Store, a: Allocator, sid: []const u8) Error![]Event {
-    const info = (try s.getSession(a, sid)) orelse return &.{};
+    const info = (try s.getSessionHead(a, sid)) orelse return &.{};
     return s.path(a, info.head);
 }
 
@@ -474,6 +566,13 @@ pub fn getBlob(s: *Store, a: Allocator, hash: []const u8) Error!?[]const u8 {
     return try a.dupe(u8, st.blob(0));
 }
 
+/// True when the blob store already holds this version.
+pub fn hasBlob(s: *Store, hash: []const u8) Error!bool {
+    var st = try s.db.prepare("SELECT 1 FROM blobs WHERE hash = ?", .{hash});
+    defer st.deinit();
+    return try st.step();
+}
+
 // ---- MCP catalog cache --------------------------------------------------------
 
 pub const CatalogRow = struct {
@@ -491,6 +590,19 @@ pub const CatalogMeta = struct {
     /// Digest of the authorization context when `cache_scope` is "private".
     auth_hash: []const u8 = "",
 };
+
+/// O(1) primary-key lookup of a single cached MCP tool schema.
+pub fn catalogGetOne(s: *Store, a: Allocator, server: []const u8, name: []const u8) Error!?CatalogRow {
+    var st = try s.db.prepare("SELECT server, name, description, schema FROM mcp_catalog WHERE server = ? AND name = ?", .{ server, name });
+    defer st.deinit();
+    if (!try st.step()) return null;
+    return .{
+        .server = try a.dupe(u8, st.text(0)),
+        .name = try a.dupe(u8, st.text(1)),
+        .description = try a.dupe(u8, st.text(2)),
+        .schema = try a.dupe(u8, st.text(3)),
+    };
+}
 
 pub fn catalogGet(s: *Store, a: Allocator, server: []const u8) Error![]CatalogRow {
     var st = try s.db.prepare("SELECT server, name, description, schema FROM mcp_catalog WHERE server = ? ORDER BY name", .{server});

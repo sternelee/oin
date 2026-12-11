@@ -32,7 +32,12 @@ pub fn toMarkdown(a: Allocator, html: []const u8, opts: Options) !Doc {
     var c: Converter = .{ .a = a, .src = html, .base = opts.base_url };
     defer c.deinit();
     try c.run();
-    const text = try a.dupe(u8, std.mem.trim(u8, c.out.items, " \t\r\n"));
+    const trimmed = std.mem.trim(u8, c.out.items, " \t\r\n");
+    if (trimmed.len > 0 and trimmed.ptr != c.out.items.ptr) {
+        std.mem.copyForwards(u8, c.out.items[0..trimmed.len], trimmed);
+    }
+    c.out.shrinkRetainingCapacity(trimmed.len);
+    const text = try c.out.toOwnedSlice(a);
     errdefer a.free(text);
     const title = if (c.title) |t| try a.dupe(u8, t) else try a.dupe(u8, "");
     return .{ .title = title, .text = text };
@@ -588,9 +593,11 @@ const Converter = struct {
 
     fn text(c: *Converter, raw: []const u8) !void {
         if (c.skip != null) return;
-        c.scratch.clearRetainingCapacity();
-        try decodeInto(c.a, &c.scratch, raw);
-        const s = c.scratch.items;
+        const s: []const u8 = if (std.mem.findScalar(u8, raw, '&') == null) raw else blk: {
+            c.scratch.clearRetainingCapacity();
+            try decodeInto(c.a, &c.scratch, raw);
+            break :blk c.scratch.items;
+        };
         if (c.pre_depth > 0) return c.pre_buf.appendSlice(c.a, s);
         if (c.in_head) {
             if (isBlank(s)) return;
