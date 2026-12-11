@@ -19,6 +19,7 @@ const ORDER = [
   "tools",
   "rewind",
   "subagents",
+  "swarm",
   "codemode",
   "mcp",
   "hooks",

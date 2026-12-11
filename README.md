@@ -41,6 +41,7 @@ oi serve --web                  # web UI and HTTP API on 127.0.0.1:4096 (--host:
 - **Approvals.** File changes show their diff first; permission rules allow, ask or deny ahead of time.
 - **Rewind.** Move back to any point in a session and the files follow. The next prompt starts a new branch.
 - **Sub-agents.** Delegate tasks to agents that run in parallel, in the background, or in their own git worktree.
+- **Swarm sessions.** `/swarm <task>` starts a temporary parallel session in the same working tree and branch, coordinating reads and writes and auto-resolving conflicts as they happen (see [Swarm sessions](docs/swarm.md)).
 - **Extensible.** MCP servers, skills, custom commands, hooks and JavaScript plugins.
 - **Embeddable.** ACP over stdio for editors, a local HTTP API with a web UI, and a C library.
 
@@ -49,7 +50,7 @@ oi serve --web                  # web UI and HTTP API on 127.0.0.1:4096 (--host:
 - [Getting started](docs/getting-started.md): install, the terminal UI, scripting
 - [Configuration](docs/configuration.md) · [Providers](docs/providers.md) · [Permissions](docs/permissions.md)
 - [Prompts, commands and skills](docs/prompts.md) · [Tools](docs/tools.md) · [Rewind](docs/rewind.md)
-- [Sub-agents](docs/subagents.md) · [Codemode](docs/codemode.md) · [MCP](docs/mcp.md) · [Hooks](docs/hooks.md) · [Plugins](docs/plugins.md)
+- [Sub-agents](docs/subagents.md) · [Swarm sessions](docs/swarm.md) · [Codemode](docs/codemode.md) · [MCP](docs/mcp.md) · [Hooks](docs/hooks.md) · [Plugins](docs/plugins.md)
 - [Integrations](docs/integrations.md): ACP, HTTP, web UI, C ABI
 - [Security model](docs/security.md) · [Architecture](docs/architecture.md) · [Platforms and limitations](docs/platforms.md)
 - [Development](docs/development.md): building, testing, releases · [Design](DESIGN.md)

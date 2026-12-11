@@ -23,6 +23,12 @@ pub const FileChange = struct {
     after: []const u8,
 };
 
+/// What a text read saw, for shared-workspace change notices.
+pub const ReadStamp = struct {
+    path: []const u8,
+    hash: []const u8,
+};
+
 pub const Output = struct {
     content: []const u8,
     is_error: bool = false,
@@ -31,6 +37,9 @@ pub const Output = struct {
     /// Non-image native media for the model (PDF, audio).
     attachments: []const media.Attachment = &.{},
     change: ?FileChange = null,
+    /// A text read's canonical path and full-content hash, used by shared
+    /// workspace sessions to notice a peer changing the file under them.
+    read_stamp: ?ReadStamp = null,
 
     fn err(a: Allocator, comptime fmt: []const u8, args: anytype) Output {
         return .{ .content = std.fmt.allocPrint(a, fmt, args) catch fmt, .is_error = true };
@@ -170,6 +179,9 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
 
     var chunk_buf: [64 * 1024]u8 = undefined;
     var first_chunk = true;
+    // The read stamp hashes the whole file: hash the streamed chunks so the
+    // digest is available without ever holding the file in memory.
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     while (true) {
         const chunk: []const u8 = if (first_chunk) blk: {
             first_chunk = false;
@@ -180,6 +192,7 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
             break :blk chunk_buf[0..n];
         };
         if (chunk.len == 0) break;
+        hasher.update(chunk);
         any_byte = true;
         last_byte = chunk[chunk.len - 1];
         if (!collecting) {
@@ -228,7 +241,13 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
         out.print(a, "[showing lines {d}-{d} of {d}; continue with offset={d}]\n", .{ offset, offset + shown -| 1, total, offset + shown }) catch {};
     }
     if (total == 0) out.appendSlice(a, "[empty file]\n") catch {};
-    return .{ .content = out.items };
+    return .{ .content = out.items, .read_stamp = readStamp(a, abs, hasher.finalResult()) };
+}
+
+/// The hash shared-workspace tracking compares against a later write's
+/// "before" blob (null when memory is exhausted; tracking is best effort).
+fn readStamp(a: Allocator, abs: []const u8, digest: [32]u8) ?ReadStamp {
+    return .{ .path = abs, .hash = a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) catch return null };
 }
 
 fn listDir(a: Allocator, io: Io, p: []const u8, abs: []const u8) Output {

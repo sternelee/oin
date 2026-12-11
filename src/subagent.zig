@@ -85,6 +85,31 @@ const builtins = [_]Profile{
     },
 };
 
+/// The internal profile a `/swarm` worker runs under. It is not listed as an
+/// agent type: only the user's `/swarm` command starts these.
+const swarm_profile: Profile = .{
+    .name = "swarm",
+    .description = "a temporary parallel session in the shared workspace",
+    .worktree = false,
+    .background = true,
+    .max_steps = 80,
+    .body =
+    \\You are a swarm worker: you work in the same working tree and branch as the parent and other swarm sessions, on one task. Changes are live immediately; do not commit, push, reset, checkout or switch branches.
+    \\The harness watches the files you read. If another agent changes one of them, you will receive a notice before your next step: re-read the file and reconcile your edit with the new contents. When two edits overlap, the harness may three-way merge them; if it tells you a resolver was started, do not edit that file until the resolver finishes. If conflict markers remain without a resolver, resolve them in place instead of discarding one side.
+    \\Make focused changes and verify them. Finish with a concise report: what changed, how you verified it, and anything left open.
+    ,
+};
+
+/// The internal profile that resolves shared-workspace conflicts.
+const swarm_resolver_profile: Profile = .{
+    .name = "swarm-resolver",
+    .description = "resolves conflicts between parallel swarm edits",
+    .max_steps = 20,
+    .body =
+    \\You resolve merge conflicts created when parallel swarm sessions edited the same workspace. The files named in your task contain conflict markers. Combine both sides' intent, edit only the listed files, remove every <<<<<<<, |||||||, ======= and >>>>>>> marker, run the relevant checks, and report what you resolved. Never discard one side without a technical reason. Do not commit, push or switch branches.
+    ,
+};
+
 /// Parses a profile file: `---` frontmatter (`key: value`, `key: [a, b]`)
 /// then the instructions. Strings are allocated in `a`.
 pub fn parseProfile(a: Allocator, name_default: []const u8, text: []const u8, diag: *[]const u8) !Profile {
@@ -204,6 +229,90 @@ fn validName(n: []const u8) bool {
     return true;
 }
 
+// ---- swarm sessions ---------------------------------------------------------------
+
+/// A `/swarm` request waiting for the next pump tick.
+pub const SwarmRequest = struct {
+    id: []const u8,
+    parent_sid: []const u8,
+    task: []const u8,
+    description: []const u8,
+
+    fn destroy(q: *const SwarmRequest, k: *Kernel) void {
+        k.gpa.free(q.id);
+        k.gpa.free(q.parent_sid);
+        k.gpa.free(q.task);
+        k.gpa.free(q.description);
+    }
+};
+
+pub const SwarmState = enum { queued, running, done, failed };
+
+/// One temporary parallel session started by `/swarm`. It runs as a normal
+/// background child in the same working directory and branch as its parent;
+/// when it finishes its report is delivered to the parent session.
+pub const SwarmEntry = struct {
+    k: *Kernel,
+    arena: std.heap.ArenaAllocator,
+    request_id: []const u8,
+    /// The child session id ("" until it starts).
+    id: []const u8,
+    parent_sid: []const u8,
+    description: []const u8,
+    cwd: []const u8 = "",
+    state: SwarmState = .queued,
+    report: []const u8 = "",
+    footer: []const u8 = "",
+    stop_reason: []const u8 = "",
+    err: []const u8 = "",
+    tokens_in: i64 = 0,
+    tokens_out: i64 = 0,
+    cache_read: i64 = 0,
+    cost_usd: f64 = 0,
+    report_event: []const u8 = "",
+    delivered: bool = false,
+    /// The user stopped it; the partial report is still delivered.
+    stopped: bool = false,
+    /// When the worker settled (monotonic ms): settled entries are kept for
+    /// `/swarm status` and the HTTP listing, then pruned.
+    ended_ms: i64 = 0,
+    /// Delivery attempts that failed to record the report (bounded retries).
+    deliver_tries: u8 = 0,
+
+    fn create(k: *Kernel, req: *const SwarmRequest) !*SwarmEntry {
+        const e = try k.gpa.create(SwarmEntry);
+        errdefer e.destroy(k);
+        e.* = .{ .k = k, .arena = .init(k.gpa), .request_id = "", .id = "", .parent_sid = "", .description = "" };
+        const a = e.arena.allocator();
+        e.request_id = try a.dupe(u8, req.id);
+        e.parent_sid = try a.dupe(u8, req.parent_sid);
+        e.description = try a.dupe(u8, req.description);
+        return e;
+    }
+
+    fn destroy(e: *SwarmEntry, k: *Kernel) void {
+        e.arena.deinit();
+        k.gpa.destroy(e);
+    }
+};
+
+/// What one session last saw in a shared workspace file.
+const SeenFile = struct {
+    sid: []const u8,
+    cwd: []const u8,
+    path: []const u8,
+    hash: []const u8,
+};
+
+/// The result of recording a write for shared-workspace coordination.
+pub const WriteOutcome = struct {
+    /// A message for the writer's tool result ("" when nothing happened).
+    note: []const u8 = "",
+    /// The file's hash after any automatic three-way merge ("" to leave the
+    /// recorded hash unchanged).
+    after_hash: []const u8 = "",
+};
+
 // ---- registry ---------------------------------------------------------------------
 
 /// Kernel-wide sub-agent state (main thread): profiles and live children.
@@ -215,6 +324,15 @@ pub const Registry = struct {
     profiles: std.ArrayList(Profile) = .empty,
     children: std.ArrayList(*Child) = .empty,
     running: u32 = 0,
+    /// `/swarm` requests waiting for a pump tick to start.
+    swarm_requests: std.ArrayList(SwarmRequest) = .empty,
+    /// Live and recently finished swarm sessions (in memory, per process).
+    swarms: std.ArrayList(*SwarmEntry) = .empty,
+    /// What live swarm sessions last read, for shared-workspace notices
+    /// and stale-write merges.
+    seen: std.ArrayList(SeenFile) = .empty,
+    /// `swarmTick` is on the stack (an emit may pump the TUI).
+    swarm_ticking: bool = false,
 
     /// Built-ins, then ~/.config/oi/agents/*.md, then <cwd>/.oi/agents/*.md;
     /// a later profile replaces an earlier one of the same name. Plugin
@@ -329,23 +447,26 @@ pub const Registry = struct {
         return n;
     }
 
-    /// Starts queued children while there is capacity (every pump tick).
+    /// Starts queued children while there is capacity (every pump tick),
+    /// then starts queued swarms and delivers finished swarm reports.
     pub fn tick(r: *Registry, k: *Kernel) void {
-        if (r.children.items.len == 0) return;
-        var i: usize = 0;
-        while (i < r.children.items.len) : (i += 1) {
-            const c = r.children.items[i];
-            if (c.state == .queued) {
-                if (c.scope.cancel.requested()) {
-                    c.state = .running; // so finish() accounts it
-                    r.running += 1;
-                    // finishing may remove it from the list: the rest waits a tick
-                    return c.finishWith(.{ .stop_reason = "cancelled" }, "");
+        if (r.children.items.len > 0) {
+            var i: usize = 0;
+            while (i < r.children.items.len) : (i += 1) {
+                const c = r.children.items[i];
+                if (c.state == .queued) {
+                    if (c.scope.cancel.requested()) {
+                        c.state = .running; // so finish() accounts it
+                        r.running += 1;
+                        // finishing may remove it from the list: the rest waits a tick
+                        return c.finishWith(.{ .stop_reason = "cancelled" }, "");
+                    }
+                    if (r.running >= k.cfg.subagent_max_parallel) break;
+                    c.run();
                 }
-                if (r.running >= k.cfg.subagent_max_parallel) break;
-                c.run();
             }
         }
+        swarmTick(r, k);
     }
 
     /// Children (live in this process) of a session.
@@ -358,11 +479,28 @@ pub const Registry = struct {
     }
 
     /// True while a session has background children that are still running
-    /// or whose reports are not delivered yet.
+    /// or whose reports are not delivered yet, or swarm work that must finish
+    /// before the session is idle.
     pub fn pendingFor(r: *const Registry, sid: []const u8) bool {
         for (r.children.items) |c| {
             if (c.background and std.mem.eql(u8, c.parent_sid, sid)) return true;
         }
+        for (r.swarms.items) |e| {
+            if (!e.delivered and std.mem.eql(u8, e.parent_sid, sid)) return true;
+        }
+        for (r.swarm_requests.items) |q| {
+            if (std.mem.eql(u8, q.parent_sid, sid)) return true;
+        }
+        return false;
+    }
+
+    /// True while any swarm has queued work or an undelivered report
+    /// (clients keep pumping; swarms run while the parent is busy).
+    pub fn swarmActive(r: *const Registry) bool {
+        if (r.swarm_ticking) return true;
+        if (r.swarm_requests.items.len > 0) return true;
+        for (r.children.items) |c| if (c.conflict_path.len > 0) return true;
+        for (r.swarms.items) |e| if (!e.delivered) return true;
         return false;
     }
 
@@ -371,6 +509,17 @@ pub const Registry = struct {
         // their turns can no longer settle (the kernel is closing)
         for (r.children.items) |c| c.destroy();
         r.children.deinit(k.gpa);
+        for (r.swarms.items) |e| e.destroy(k);
+        r.swarms.deinit(k.gpa);
+        for (r.swarm_requests.items) |q| q.destroy(k);
+        r.swarm_requests.deinit(k.gpa);
+        for (r.seen.items) |s| {
+            k.gpa.free(s.sid);
+            k.gpa.free(s.cwd);
+            k.gpa.free(s.path);
+            k.gpa.free(s.hash);
+        }
+        r.seen.deinit(k.gpa);
         r.profiles.deinit(k.gpa);
         if (r.arena) |*ar| ar.deinit();
         if (r.plugin_arena) |*ar| ar.deinit();
@@ -438,6 +587,13 @@ pub const Child = struct {
     schema: []const u8 = "",
     worktree: []const u8 = "",
     worktree_base: []const u8 = "",
+    /// A `/swarm` worker: its report is delivered directly from the shared
+    /// workspace (there is no worktree to merge).
+    swarm: bool = false,
+    /// A shared-workspace conflict resolver: finishWith checks the file
+    /// instead of delivering a normal report.
+    conflict_path: []const u8 = "",
+    conflict_sids: []const []const u8 = &.{},
     turn: ?*Turn = null,
     /// Monotonic start time of the child's run (0 while queued).
     started_ms: i64 = 0,
@@ -481,8 +637,16 @@ pub const Child = struct {
     fn finishWith(c: *Child, res: agent.TurnResult, err: []const u8) void {
         const k = c.k;
         c.state = .done;
-        k.agents.running -|= 1;
         c.result = res;
+        if (c.conflict_path.len > 0) {
+            k.agents.running -|= 1;
+            return conflictResolverDone(c, res, err);
+        }
+        if (c.swarm) {
+            k.agents.running -|= 1;
+            return swarmWorkerDone(c, res, err);
+        }
+        k.agents.running -|= 1;
         var arena: std.heap.ArenaAllocator = .init(k.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -647,7 +811,7 @@ pub fn start(k: *Kernel, dc: dispatch.Ctx, input: json.Value, cont: Cont) void {
     }
     const schema_text: []const u8 = if (json.get(input, "output_schema")) |sv| (json.stringify(a, sv) catch "") else "";
 
-    spawn(k, a, .{
+    _ = spawn(k, a, .{
         .parent = parent,
         .call_id = dc.call_id,
         .profile = prof,
@@ -681,12 +845,21 @@ const Spawn = struct {
     model: catalog.Model,
     effort: []const u8 = "",
     schema: []const u8,
+    /// Use this child id (swarm entries need the id before spawn starts).
+    id: []const u8 = "",
+    /// A `/swarm` worker: it shares the parent's working directory and
+    /// branch; its report is delivered directly when it finishes.
+    swarm: bool = false,
+    /// A shared-workspace conflict resolver: finishWith checks this file
+    /// for remaining conflict markers instead of delivering a report.
+    conflict_path: []const u8 = "",
+    conflict_sids: []const []const u8 = &.{},
 };
 
-fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, Store, Worktree }!void {
+fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, Store, Worktree }![]const u8 {
     const parent = sp.parent;
     const prof = sp.profile;
-    const child_id = try util.newId(a, k.io, "s_");
+    const child_id = if (sp.id.len > 0) sp.id else try util.newId(a, k.io, "s_");
 
     // git worktree (created synchronously: a few ms)
     var wt_path: []const u8 = "";
@@ -822,6 +995,8 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
         .description = "",
         .scope = scope,
         .background = sp.background,
+        .swarm = sp.swarm,
+        .conflict_path = sp.conflict_path,
         .text = null,
     };
     const ca = c.arena.allocator();
@@ -831,8 +1006,14 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
     c.agent = try ca.dupe(u8, prof.name);
     c.description = try ca.dupe(u8, sp.description);
     c.schema = try ca.dupe(u8, sp.schema);
+    c.conflict_path = try ca.dupe(u8, sp.conflict_path);
     c.worktree = try ca.dupe(u8, wt_path);
     c.worktree_base = try ca.dupe(u8, wt_base);
+    if (sp.conflict_sids.len > 0) {
+        const sids = try ca.alloc([]const u8, sp.conflict_sids.len);
+        for (sp.conflict_sids, sids) |sid, *dst| dst.* = try ca.dupe(u8, sid);
+        c.conflict_sids = sids;
+    }
     if (fork_result == null) c.text = try ca.dupe(u8, sp.task);
     try k.agents.children.append(k.gpa, c);
 
@@ -846,6 +1027,7 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
     } else {
         k.emitFor(scope, .{ .kind = .agent_status, .text = "queued (subagent_max_parallel reached)", .tool_name = prof.name });
     }
+    return child_id;
 }
 
 /// `agent {to, task}` / `agent {to, stop: true}`: a follow-up for an agent
@@ -930,6 +1112,7 @@ pub fn beforeStep(k: *Kernel, s: *Scope) void {
         }
     }
     _ = appendReports(k, s.sid);
+    flushSwarmEvents(k, s.sid);
     // replay: recorded background reports arrive where they did
     for (replay.dueReports(k, s.sid)) |rep| _ = k.store.append(a, s.sid, "agent_report", rep.payload, .{ .tainted = true }) catch {};
 }
@@ -994,6 +1177,765 @@ const AutoTurn = struct {
     }
 };
 
+// ---- swarm sessions ---------------------------------------------------------------
+
+pub const SwarmError = error{ Empty, NoSession, ReadOnly, OutOfMemory };
+
+/// The prefix that names a swarm session in listings, notices and
+/// `/swarm stop`: ids are `s_` + 16 hex digits of the start time + 8 random,
+/// so a shorter prefix is the same for swarms started in the same seconds.
+pub fn shortId(id: []const u8) []const u8 {
+    return id[0..@min(id.len, 14)];
+}
+
+/// `/swarm <task>`: queues a parallel session in the same working tree and
+/// branch as its parent. It runs in the background; its report is delivered
+/// to the parent when it finishes. No worktree and no branch merge are
+/// involved; stale writes are three-way merged in place.
+pub fn requestSwarm(k: *Kernel, a: Allocator, sid: []const u8, task_in: []const u8) SwarmError![]const u8 {
+    const task = util.trimSpace(task_in);
+    if (task.len == 0) return error.Empty;
+    if (sid.len == 0) return error.NoSession;
+    var mode = k.cfg.mode;
+    if (k.scopeOf(sid)) |sc| mode = Scope.mode(sc);
+    if (mode == .read_only) return error.ReadOnly;
+
+    const rid = try util.newId(a, k.io, "q_");
+    const desc = util.firstLine(task, 60);
+    const qid = k.gpa.dupe(u8, rid) catch return error.OutOfMemory;
+    const qparent = k.gpa.dupe(u8, sid) catch {
+        k.gpa.free(qid);
+        return error.OutOfMemory;
+    };
+    const qtask = k.gpa.dupe(u8, task) catch {
+        k.gpa.free(qid);
+        k.gpa.free(qparent);
+        return error.OutOfMemory;
+    };
+    const qdesc = k.gpa.dupe(u8, desc) catch {
+        k.gpa.free(qid);
+        k.gpa.free(qparent);
+        k.gpa.free(qtask);
+        return error.OutOfMemory;
+    };
+    const q = SwarmRequest{ .id = qid, .parent_sid = qparent, .task = qtask, .description = qdesc };
+    var handed_off = false;
+    errdefer if (!handed_off) q.destroy(k);
+    try k.agents.swarm_requests.append(k.gpa, q);
+    handed_off = true;
+    // Start now: a swarm must not wait for the parent's current turn to end.
+    // swarmTick starts a child without blocking this turn.
+    swarmTick(&k.agents, k);
+    for (k.agents.swarms.items) |e| {
+        if (!std.mem.eql(u8, e.request_id, rid)) continue;
+        if (e.id.len == 0) return std.fmt.allocPrint(a, "swarm could not start: {s}", .{if (e.err.len > 0) e.err else "unknown error"});
+        const short = shortId(e.id);
+        if (e.state == .failed) return std.fmt.allocPrint(a, "swarm {s} failed: {s}", .{ short, util.firstLine(if (e.err.len > 0) e.err else e.report, 160) });
+        return std.fmt.allocPrint(a, "swarm {s} started · {s}\n  shares this working tree and branch · changes are live while it runs\n  runs in the background; its report joins this conversation when it finishes", .{ short, e.description });
+    }
+    return std.fmt.allocPrint(a, "swarm queued · starts at the next step", .{});
+}
+
+/// `/swarm` with no arguments: this session's swarm sessions.
+pub fn describeSwarms(k: *Kernel, a: Allocator, sid: []const u8, w: *Io.Writer) !void {
+    _ = a;
+    var any = false;
+    for (k.agents.swarm_requests.items) |q| {
+        if (!std.mem.eql(u8, q.parent_sid, sid)) continue;
+        if (!any) try w.writeAll("swarm sessions for this session:\n");
+        any = true;
+        try w.print("  (queued)  {s}\n", .{util.firstLine(q.description, 80)});
+    }
+    for (k.agents.swarms.items) |e| {
+        if (!std.mem.eql(u8, e.parent_sid, sid)) continue;
+        if (!any) try w.writeAll("swarm sessions for this session:\n");
+        any = true;
+        const id = if (e.id.len > 0) shortId(e.id) else "(queued)";
+        var state_buf: [32]u8 = undefined;
+        const state = std.fmt.bufPrint(&state_buf, "{s}{s}", .{ @tagName(e.state), if (e.delivered) " · delivered" else "" }) catch @tagName(e.state);
+        try w.print("  {s}  {s: <20} {s}\n", .{ id, state, util.firstLine(e.description, 70) });
+        if (e.cwd.len > 0) try w.print("      shared workspace {s}\n", .{e.cwd});
+    }
+    if (!any) try w.writeAll("no swarm sessions in this session yet (use /swarm <task>)\n");
+}
+
+/// `/swarm stop <id|all>`: cancels matching workers and conflict resolvers.
+pub fn stopSwarms(k: *Kernel, sid: []const u8, which: []const u8) usize {
+    const all = which.len == 0 or std.mem.eql(u8, which, "all");
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < k.agents.swarm_requests.items.len) {
+        const q = k.agents.swarm_requests.items[i];
+        if (!std.mem.eql(u8, q.parent_sid, sid) or !(all or std.mem.startsWith(u8, q.id, which))) {
+            i += 1;
+            continue;
+        }
+        const gone = k.agents.swarm_requests.orderedRemove(i);
+        gone.destroy(k);
+        n += 1;
+    }
+    for (k.agents.swarms.items) |e| {
+        if (!std.mem.eql(u8, e.parent_sid, sid)) continue;
+        if (!(all or (e.id.len > 0 and std.mem.startsWith(u8, e.id, which)))) continue;
+        var hit = false;
+        for (k.agents.children.items) |c| {
+            if (!std.mem.eql(u8, c.id, e.id)) continue;
+            c.scope.cancel.set();
+            hit = true;
+        }
+        for (k.agents.children.items) |c| {
+            if (c.conflict_path.len == 0) continue;
+            var for_this = all;
+            for (c.conflict_sids) |csid| if (std.mem.eql(u8, csid, e.id)) {
+                for_this = true;
+                break;
+            };
+            if (for_this) {
+                c.scope.cancel.set();
+                hit = true;
+            }
+        }
+        if (hit) {
+            e.stopped = true;
+            n += 1;
+        }
+        // A settled swarm has nothing to stop: its report was built when it
+        // finished and is delivered at the parent's next step (or by a tick).
+    }
+    // A resolver for a parent-only conflict has no swarm entry to match;
+    // "/swarm stop all" still cancels it, so no orphan resolver keeps running.
+    if (all) {
+        for (k.agents.children.items) |c| {
+            if (c.conflict_path.len == 0 or !std.mem.eql(u8, c.parent_sid, sid) or c.state == .done) continue;
+            if (!c.scope.cancel.requested()) {
+                c.scope.cancel.set();
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+fn swarmTick(r: *Registry, k: *Kernel) void {
+    if (r.swarm_ticking) return;
+    r.swarm_ticking = true;
+    defer r.swarm_ticking = false;
+    // Start queued requests. This may run while the parent's turn is in
+    // flight: spawning a child starts its Turn without blocking the parent.
+    while (r.swarm_requests.items.len > 0) {
+        const q = r.swarm_requests.orderedRemove(0);
+        defer q.destroy(k);
+        startSwarmRequest(k, &q) catch |e| k.notice(q.parent_sid, "swarm could not start: {s}", .{switch (e) {
+            error.OutOfMemory => "out of memory",
+            error.Store => k.store.errmsg(),
+        }});
+    }
+    // Finished reports go to the parent at its next step boundary; when it
+    // is idle, deliver now and wake it.
+    for (r.swarms.items) |e| {
+        if (e.delivered) continue;
+        if (e.state != .done and e.state != .failed) continue;
+        if (k.scopeOf(e.parent_sid) != null) continue;
+        flushSwarm(k, e);
+    }
+    // Drop settled swarm entries and the reads recorded while they worked:
+    // the sharing window for a directory closes when its last swarm settles,
+    // so an old read can never become a merge base for a later write.
+    pruneSettled(r, k);
+}
+
+/// Appends finished swarm reports at a step boundary of a running parent.
+/// Called by `beforeStep`.
+fn flushSwarmEvents(k: *Kernel, sid: []const u8) void {
+    for (k.agents.swarms.items) |e| {
+        if (e.delivered) continue;
+        if (!(e.state == .done or e.state == .failed)) continue;
+        if (!std.mem.eql(u8, e.parent_sid, sid)) continue;
+        if (e.report_event.len == 0) continue;
+        _ = flushSwarmAt(k, e);
+    }
+}
+
+/// Appends the report as an `agent_report` event. False while it could not
+/// be stored yet: the next tick retries, up to a few times.
+fn flushSwarmAt(k: *Kernel, e: *SwarmEntry) bool {
+    if (e.report_event.len == 0) {
+        e.delivered = true;
+        return false;
+    }
+    if (!e.delivered) {
+        var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+        defer scratch.deinit();
+        if (k.store.append(scratch.allocator(), e.parent_sid, "agent_report", e.report_event, .{ .tainted = true })) |_| {
+            e.delivered = true;
+        } else |_| {
+            // a persistent store error must not keep every client pumping
+            e.deliver_tries +|= 1;
+            if (e.deliver_tries < 3) return false;
+            e.delivered = true;
+            k.notice(e.parent_sid, "swarm {s}: its report could not be recorded", .{shortId(e.id)});
+            return false;
+        }
+    }
+    return true;
+}
+
+fn flushSwarm(k: *Kernel, e: *SwarmEntry) void {
+    if (!flushSwarmAt(k, e)) return;
+    if (swarmReportsPending(&k.agents, e.parent_sid)) return;
+    wakeParent(k, e.parent_sid);
+}
+
+/// Forgets settled swarm sessions (after a grace period, or above the cap)
+/// and every read recorded in a directory with no live swarm left.
+fn pruneSettled(r: *Registry, k: *Kernel) void {
+    const now = util.monoMs(k.io);
+    var i: usize = 0;
+    while (i < r.swarms.items.len) {
+        const e = r.swarms.items[i];
+        const settled = e.state == .done or e.state == .failed;
+        const expired = settled and e.delivered and e.ended_ms > 0 and now - e.ended_ms >= swarm_retention_ms;
+        const overflow = settled and e.delivered and r.swarms.items.len > max_swarms;
+        if (expired or overflow) {
+            _ = r.swarms.orderedRemove(i);
+            e.destroy(k);
+            continue;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < r.seen.items.len) {
+        const s = r.seen.items[i];
+        if (liveSwarmIn(k, s.cwd)) {
+            i += 1;
+            continue;
+        }
+        const gone = r.seen.orderedRemove(i);
+        k.gpa.free(gone.sid);
+        k.gpa.free(gone.cwd);
+        k.gpa.free(gone.path);
+        k.gpa.free(gone.hash);
+    }
+}
+
+fn swarmReportsPending(r: *const Registry, sid: []const u8) bool {
+    for (r.swarm_requests.items) |q| if (std.mem.eql(u8, q.parent_sid, sid)) return true;
+    for (r.swarms.items) |e| {
+        if (!std.mem.eql(u8, e.parent_sid, sid)) continue;
+        if (!e.delivered) return true;
+    }
+    return false;
+}
+
+fn wakeParent(k: *Kernel, sid: []const u8) void {
+    if (sid.len == 0 or k.scopeOf(sid) != null) return;
+    const scope = Scope.create(k, .{ .sid = sid }) catch return;
+    defer scope.release();
+    const owner = k.gpa.create(AutoTurn) catch return;
+    owner.* = .{};
+    owner.t = Turn.start(k, scope, .{ .on_done = .init(owner, AutoTurn.done) }) catch {
+        k.gpa.destroy(owner);
+        return;
+    };
+}
+
+fn startSwarmRequest(k: *Kernel, q: *const SwarmRequest) error{ OutOfMemory, Store }!void {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const e = try SwarmEntry.create(k, q);
+    var handed_off = false;
+    errdefer if (!handed_off) e.destroy(k);
+
+    var temp_parent = false;
+    const parent = k.scopeOf(q.parent_sid) orelse blk: {
+        temp_parent = true;
+        break :blk try Scope.create(k, .{ .sid = q.parent_sid });
+    };
+    defer if (temp_parent) parent.release();
+
+    // Register the entry before the child starts, so a child that finishes
+    // synchronously (for example Turn.start fails) can still find it and
+    // deliver a report. The child id is chosen here for the same reason.
+    const cid = try util.newId(a, k.io, "s_");
+    const ea = e.arena.allocator();
+    e.id = try ea.dupe(u8, cid);
+    e.cwd = try ea.dupe(u8, parent.cwd);
+    e.state = .running;
+    try k.agents.swarms.append(k.gpa, e);
+    handed_off = true;
+
+    _ = spawn(k, a, .{
+        .parent = parent,
+        .id = e.id,
+        .call_id = try std.fmt.allocPrint(a, "swarm:{s}", .{q.id}),
+        .profile = &swarm_profile,
+        .task = q.task,
+        .description = q.description,
+        .context = .fresh,
+        .worktree = false,
+        .background = true,
+        .model = parent.model,
+        .schema = "",
+        .swarm = true,
+    }, .none) catch |err| {
+        e.state = .failed;
+        e.ended_ms = util.monoMs(k.io);
+        e.err = switch (err) {
+            error.Store => k.store.errmsg(),
+            error.OutOfMemory => "out of memory",
+            error.Worktree => "worktree isolation is not used by swarms",
+        };
+        e.stop_reason = "error";
+        e.report = e.arena.allocator().dupe(u8, e.err) catch "";
+        buildSwarmReport(k, e);
+        return;
+    };
+    k.notice(q.parent_sid, "swarm {s} started · {s}", .{ shortId(cid), q.description });
+}
+
+fn findSwarm(k: *Kernel, child_id: []const u8) ?*SwarmEntry {
+    for (k.agents.swarms.items) |e| if (std.mem.eql(u8, e.id, child_id)) return e;
+    return null;
+}
+
+fn swarmWorkerDone(c: *Child, res: agent.TurnResult, err: []const u8) void {
+    const k = c.k;
+    const e = findSwarm(k, c.id) orelse {
+        // Should not happen; fall back to the normal background delivery.
+        var arena: std.heap.ArenaAllocator = .init(k.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var report = lastReport(k, a, c.id);
+        if (report.len == 0) report = if (err.len > 0) err else "(the agent produced no report)";
+        if (c.worktree.len > 0) report = worktreeSummary(k, a, c, report);
+        c.report_event = std.fmt.allocPrint(c.arena.allocator(), "{{\"agent_id\":{f},\"agent\":\"swarm\",\"description\":{f},\"status\":{f},\"report\":{f},\"footer\":\"\",\"usage\":{{}}}}", .{
+            json.fmtString(c.id), json.fmtString(c.description), json.fmtString(res.stop_reason), json.fmtString(report),
+        }) catch "";
+        deliver(k, c.parent_sid);
+        return;
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(k.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var report = lastReport(k, a, c.id);
+    if (report.len == 0) report = if (err.len > 0) err else "(the agent produced no report)";
+    const ok = std.mem.eql(u8, res.stop_reason, "end_turn") or std.mem.eql(u8, res.stop_reason, "max_steps") or
+        std.mem.eql(u8, res.stop_reason, "stop_sequence") or std.mem.eql(u8, res.stop_reason, "max_tokens");
+    const footer = c.footer(a, res) catch "";
+    k.emitFor(c.scope, .{ .kind = .agent_end, .text = res.stop_reason, .tool_name = "swarm", .is_error = !ok, .tokens_in = res.tokens_in, .tokens_out = res.tokens_out, .cost_usd = res.cost_usd });
+    if (c.scope.parent) |p| if (p.turn) |pt| @as(*Turn, @ptrCast(@alignCast(pt))).addChildUsage(res);
+
+    const ea = e.arena.allocator();
+    e.report = ea.dupe(u8, report) catch "";
+    e.footer = ea.dupe(u8, footer) catch "";
+    e.stop_reason = ea.dupe(u8, res.stop_reason) catch "";
+    e.err = ea.dupe(u8, err) catch "";
+    e.tokens_in = res.tokens_in;
+    e.tokens_out = res.tokens_out;
+    e.cache_read = res.cache_read;
+    e.cost_usd = res.cost_usd;
+    e.cwd = ea.dupe(u8, c.scope.cwd) catch e.cwd;
+    e.state = if (err.len > 0 or std.mem.eql(u8, res.stop_reason, "error")) .failed else .done;
+    e.ended_ms = util.monoMs(k.io);
+    buildSwarmReport(k, e);
+
+    c.remove();
+    c.destroy();
+}
+
+fn buildSwarmReport(k: *Kernel, e: *SwarmEntry) void {
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const ea = e.arena.allocator();
+    const report = std.fmt.allocPrint(a, "{s}\n\n[swarm {s} shared the workspace at {s}; its file changes are already live]", .{
+        e.report, if (e.id.len > 0) e.id else "(not started)", if (e.cwd.len > 0) e.cwd else "?",
+    }) catch e.report;
+    const usage = std.fmt.allocPrint(a, "{{\"tokens_in\":{d},\"tokens_out\":{d},\"cache_read\":{d},\"cost_usd\":{d}}}", .{
+        e.tokens_in, e.tokens_out, e.cache_read, e.cost_usd,
+    }) catch "{}";
+    e.report_event = std.fmt.allocPrint(ea, "{{\"agent_id\":{f},\"agent\":\"swarm\",\"description\":{f},\"status\":{f},\"report\":{f},\"footer\":{f},\"usage\":{s}}}", .{
+        json.fmtString(e.id),
+        json.fmtString(e.description),
+        json.fmtString(if (e.stopped) "stopped" else e.stop_reason),
+        json.fmtString(report),
+        json.fmtString(e.footer),
+        usage,
+    }) catch "";
+}
+
+fn conflictResolverDone(c: *Child, res: agent.TurnResult, err: []const u8) void {
+    const k = c.k;
+    var arena: std.heap.ArenaAllocator = .init(k.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ok = std.mem.eql(u8, res.stop_reason, "end_turn") or std.mem.eql(u8, res.stop_reason, "max_steps");
+    k.emitFor(c.scope, .{ .kind = .agent_end, .text = res.stop_reason, .tool_name = c.agent, .is_error = !ok, .tokens_in = res.tokens_in, .tokens_out = res.tokens_out, .cost_usd = res.cost_usd });
+    if (c.scope.parent) |p| if (p.turn) |pt| @as(*Turn, @ptrCast(@alignCast(pt))).addChildUsage(res);
+
+    const data = util.readFile(a, k.io, c.conflict_path, max_merge_bytes);
+    const left = if (data) |d| hasConflictMarkers(d) else true;
+    if (!left) {
+        if (data) |d| {
+            // Record the resolved contents as a known peer version. A stale
+            // write by the parent or another swarm can then be three-way
+            // merged against it instead of silently overwriting it.
+            if (k.store.putBlob(d)) |h| setSeen(k, c.id, c.scope.cwd, c.conflict_path, &h) else |_| {}
+        }
+    }
+    const msg = if (left)
+        std.fmt.allocPrint(a, "conflict resolver {s}: conflict markers remain in {s}; the swarm workspace still needs a manual merge{s}{s}", .{
+            c.id, c.conflict_path, if (err.len > 0) ": " else "", err,
+        }) catch "conflict markers remain"
+    else
+        std.fmt.allocPrint(a, "conflict in {s} resolved by {s}; re-read the file before further edits", .{ c.conflict_path, c.id }) catch "conflict resolved";
+    k.notice(c.parent_sid, "{s}", .{msg});
+    for (k.agents.children.items) |peer| {
+        if (peer.id.len == 0 or peer.conflict_path.len > 0) continue;
+        var involved = false;
+        for (c.conflict_sids) |sid| if (std.mem.eql(u8, sid, peer.id)) {
+            involved = true;
+            break;
+        };
+        if (!involved) continue;
+        peer.steer.append(k.gpa, peer.arena.allocator().dupe(u8, msg) catch continue) catch {};
+    }
+    c.remove();
+    c.destroy();
+}
+
+const max_merge_bytes: usize = 32 << 20;
+/// Reads larger than this are tracked by hash only (no merge base).
+const max_read_blob: usize = 4 << 20;
+/// A settled swarm stays listed this long for `/swarm status` and the HTTP
+/// API, then its entry (and the report it holds) is dropped.
+const swarm_retention_ms: i64 = 5 * 60 * 1000;
+/// A hard cap, so a long-lived daemon cannot accumulate swarm entries.
+const max_swarms: usize = 64;
+
+/// Three-way merge of one file through `git merge-file`. `current` is one
+/// side, `base` the common ancestor and `other` the other side.
+const Merged = struct { text: []const u8, conflicts: bool };
+
+fn threeWay(k: *Kernel, a: Allocator, base: []const u8, current: []const u8, other: []const u8, label_current: []const u8, label_other: []const u8) ?Merged {
+    const id = util.newId(a, k.io, "m_") catch return null;
+    const dir = util.join(a, &.{ k.cfg.data_dir, "swarm-tmp", id }) catch return null;
+    Io.Dir.cwd().createDirPath(k.io, dir) catch return null;
+    defer Io.Dir.cwd().deleteTree(k.io, dir) catch {};
+    const cur = util.join(a, &.{ dir, "current" }) catch return null;
+    const bas = util.join(a, &.{ dir, "base" }) catch return null;
+    const oth = util.join(a, &.{ dir, "other" }) catch return null;
+    util.writeFile(k.io, cur, current) catch return null;
+    util.writeFile(k.io, bas, base) catch return null;
+    util.writeFile(k.io, oth, other) catch return null;
+    const r = gitRun(k, a, &.{ "merge-file", "-p", "--diff3", "-L", label_current, "-L", "base", "-L", label_other, cur, bas, oth }, max_merge_bytes) orelse return null;
+    if (r.code < 0 or r.code == 255 or r.code > 127) return null;
+    return .{ .text = r.out, .conflicts = r.code != 0 or hasConflictMarkers(r.out) };
+}
+
+fn hasConflictMarkers(s: []const u8) bool {
+    return std.mem.find(u8, s, "<<<<<<< ") != null or
+        std.mem.find(u8, s, ">>>>>>> ") != null or
+        std.mem.find(u8, s, "||||||| ") != null;
+}
+
+fn isBinary(s: []const u8) bool {
+    return std.mem.findScalar(u8, s[0..@min(s.len, 8192)], 0) != null;
+}
+
+fn childBySid(k: *Kernel, sid: []const u8) ?*Child {
+    for (k.agents.children.items) |c| if (std.mem.eql(u8, c.id, sid)) return c;
+    return null;
+}
+
+fn findSeen(k: *Kernel, sid: []const u8, path: []const u8) ?*SeenFile {
+    for (k.agents.seen.items) |*s| {
+        if (std.mem.eql(u8, s.sid, sid) and std.mem.eql(u8, s.path, path)) return s;
+    }
+    return null;
+}
+
+/// `seen` only holds what agents read inside a live sharing window (a swarm
+/// working in that directory); the table is dropped when the last one
+/// settles, so an entry here is never stale.
+fn anyPeerSeen(k: *Kernel, sid: []const u8, path: []const u8, hash: []const u8) bool {
+    for (k.agents.seen.items) |s| {
+        if (std.mem.eql(u8, s.sid, sid) or !std.mem.eql(u8, s.path, path)) continue;
+        if (std.mem.eql(u8, s.hash, hash)) return true;
+    }
+    return false;
+}
+
+/// A peer's last-read version of `path`, used as the base when the writer
+/// never read the file. Prefer a version that differs from the file's
+/// current contents so a concurrent change is actually merged.
+fn peerSeenBase(k: *Kernel, sid: []const u8, cwd: []const u8, path: []const u8, before_hash: []const u8) ?[]const u8 {
+    var fallback: ?[]const u8 = null;
+    for (k.agents.seen.items) |s| {
+        if (std.mem.eql(u8, s.sid, sid) or !std.mem.eql(u8, s.path, path) or !std.mem.eql(u8, s.cwd, cwd)) continue;
+        if (!std.mem.eql(u8, s.hash, before_hash)) return s.hash;
+        if (fallback == null) fallback = s.hash;
+    }
+    return fallback;
+}
+
+fn setSeen(k: *Kernel, sid: []const u8, cwd: []const u8, path: []const u8, hash: []const u8) void {
+    if (findSeen(k, sid, path)) |s| {
+        const new_hash = k.gpa.dupe(u8, hash) catch return;
+        k.gpa.free(s.hash);
+        s.hash = new_hash;
+        return;
+    }
+    const sid_o = k.gpa.dupe(u8, sid) catch return;
+    const cwd_o = k.gpa.dupe(u8, cwd) catch {
+        k.gpa.free(sid_o);
+        return;
+    };
+    const path_o = k.gpa.dupe(u8, path) catch {
+        k.gpa.free(sid_o);
+        k.gpa.free(cwd_o);
+        return;
+    };
+    const hash_o = k.gpa.dupe(u8, hash) catch {
+        k.gpa.free(sid_o);
+        k.gpa.free(cwd_o);
+        k.gpa.free(path_o);
+        return;
+    };
+    k.agents.seen.append(k.gpa, .{ .sid = sid_o, .cwd = cwd_o, .path = path_o, .hash = hash_o }) catch {
+        k.gpa.free(sid_o);
+        k.gpa.free(cwd_o);
+        k.gpa.free(path_o);
+        k.gpa.free(hash_o);
+    };
+}
+
+/// Records that a session read a file. What it saw is the base for a later
+/// stale-write three-way merge, and its contents are kept so the merge can
+/// actually run (the read tool only hashes).
+pub fn noteRead(k: *Kernel, s: *Scope, path: []const u8, hash: []const u8) void {
+    if (s.sid.len == 0 or path.len == 0 or hash.len == 0) return;
+    if (std.mem.eql(u8, s.agent, "swarm-resolver")) return;
+    const reader = childBySid(k, s.sid);
+    const is_swarm = reader != null and reader.?.swarm;
+    // Nothing is shared unless a swarm is working in this directory. The
+    // table is dropped once the last one settles, so a read made long after
+    // a swarm ended is never recorded (nor used as a base).
+    if (!is_swarm and !liveSwarmIn(k, s.cwd)) return;
+    ensureBlob(k, path, hash);
+    setSeen(k, s.sid, s.cwd, path, hash);
+}
+
+/// Stores the contents a read saw when the blob store does not have them:
+/// the read tool only computes the hash, and a merge base without contents
+/// is useless. Best effort and bounded.
+fn ensureBlob(k: *Kernel, path: []const u8, hash: []const u8) void {
+    if (k.store.hasBlob(hash) catch return) return;
+    var arena: std.heap.ArenaAllocator = .init(k.gpa);
+    defer arena.deinit();
+    const data = util.readFile(arena.allocator(), k.io, path, max_read_blob) orelse return;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), hash)) return; // changed since that read
+    if (k.store.putBlob(data)) |_| {} else |_| {}
+}
+
+/// A swarm (or its conflict resolver) working in `cwd` right now.
+fn liveSwarmIn(k: *Kernel, cwd: []const u8) bool {
+    for (k.agents.children.items) |c| {
+        if (c.state == .done or !(c.swarm or c.conflict_path.len > 0)) continue;
+        if (std.mem.eql(u8, c.scope.cwd, cwd)) return true;
+    }
+    for (k.agents.swarms.items) |e| {
+        if (e.state == .done or e.state == .failed) continue;
+        if (e.cwd.len > 0 and std.mem.eql(u8, e.cwd, cwd)) return true;
+    }
+    return false;
+}
+
+fn resolverActive(k: *Kernel, path: []const u8) bool {
+    for (k.agents.children.items) |c| {
+        if (c.conflict_path.len > 0 and std.mem.eql(u8, c.conflict_path, path) and c.state != .done) return true;
+    }
+    return false;
+}
+
+/// Records a write/edit and reconciles it with the shared workspace. When
+/// another agent changed the file after this session last read it, the two
+/// edits are three-way merged (a resolver is started if they conflict).
+/// Other live swarms in the same directory get a steer message to re-read
+/// the file. Returns a note for the writer's tool result.
+pub fn noteWrite(k: *Kernel, s: *Scope, path: []const u8, before_hash: ?[]const u8, after_hash: []const u8, a: Allocator) WriteOutcome {
+    var out: WriteOutcome = .{};
+    if (s.sid.len == 0 or path.len == 0 or after_hash.len == 0) return out;
+    const writer = childBySid(k, s.sid);
+    const is_resolver = writer != null and writer.?.conflict_path.len > 0;
+    const tracked = !is_resolver and (liveSwarmIn(k, s.cwd) or (writer != null and writer.?.swarm));
+    var final_hash: []const u8 = after_hash;
+
+    if (tracked) {
+        // A resolver owns this file until it finishes. Do not let a late
+        // writer replace the marker file or the resolver's result: put the
+        // pre-write contents back and make the writer re-read and retry.
+        if (resolverActive(k, path)) {
+            if (before_hash) |bh| {
+                if (k.store.getBlob(a, bh)) |maybe| {
+                    if (maybe) |old| {
+                        if (util.writeFile(k.io, path, old)) |_| {
+                            out.after_hash = bh;
+                            out.note = std.fmt.allocPrint(a, "[shared workspace: a conflict resolver is working on {s}; your edit was rolled back, re-read it after the resolver finishes]", .{path}) catch "";
+                        } else |_| {
+                            out.note = std.fmt.allocPrint(a, "[shared workspace: a conflict resolver is working on {s}; your edit could not be rolled back, re-read it after the resolver finishes]", .{path}) catch "";
+                        }
+                    } else {
+                        out.note = std.fmt.allocPrint(a, "[shared workspace: a conflict resolver is working on {s}; your edit could not be rolled back, re-read it after the resolver finishes]", .{path}) catch "";
+                    }
+                } else |_| {
+                    out.note = std.fmt.allocPrint(a, "[shared workspace: a conflict resolver is working on {s}; your edit could not be rolled back, re-read it after the resolver finishes]", .{path}) catch "";
+                }
+            } else {
+                out.note = std.fmt.allocPrint(a, "[shared workspace: a conflict resolver is working on {s}; re-read it after the resolver finishes]", .{path}) catch "";
+            }
+            return out;
+        }
+        if (before_hash) |bh| {
+            if (!std.mem.eql(u8, bh, after_hash)) {
+                const own = findSeen(k, s.sid, path);
+                // A writer that never read the file still gets the peer's
+                // last-read version as a base, so a blind write cannot
+                // silently discard a concurrent edit.
+                const base_hash: ?[]const u8 = if (own) |seen| seen.hash else peerSeenBase(k, s.sid, s.cwd, path, bh);
+                if (own != null and std.mem.eql(u8, own.?.hash, bh)) {
+                    // The file is still the version this session read.
+                } else if (base_hash != null and !std.mem.eql(u8, base_hash.?, bh) and
+                    (own == null or anyPeerSeen(k, s.sid, path, bh)))
+                {
+                    const base = k.store.getBlob(a, base_hash.?) catch null;
+                    const current = k.store.getBlob(a, bh) catch null;
+                    const mine = k.store.getBlob(a, after_hash) catch null;
+                    if (base != null and current != null and mine != null and
+                        !isBinary(base.?) and !isBinary(current.?) and !isBinary(mine.?))
+                    {
+                        if (threeWay(k, a, base.?, current.?, mine.?, "workspace", "swarm")) |merged| {
+                            const final_text = merged.text;
+                            var wrote = true;
+                            util.writeFile(k.io, path, final_text) catch {
+                                wrote = false;
+                            };
+                            if (wrote) {
+                                if (k.store.putBlob(final_text)) |h| {
+                                    final_hash = a.dupe(u8, &h) catch final_hash;
+                                    out.after_hash = final_hash;
+                                } else |_| {}
+                                if (merged.conflicts) {
+                                    const started = startConflictResolver(k, writer, s, path);
+                                    out.note = if (started)
+                                        std.fmt.allocPrint(a, "[shared workspace: your edit of {s} conflicted with a concurrent swarm edit; conflict markers were written and a resolver was started]", .{path}) catch ""
+                                    else
+                                        std.fmt.allocPrint(a, "[shared workspace: your edit of {s} conflicted with a concurrent swarm edit; conflict markers were written but the resolver could not start]", .{path}) catch "";
+                                } else {
+                                    out.note = std.fmt.allocPrint(a, "[shared workspace: merged a concurrent swarm edit into {s}]", .{path}) catch "";
+                                }
+                            } else {
+                                out.note = std.fmt.allocPrint(a, "[shared workspace: could not write the merged {s}]", .{path}) catch out.note;
+                            }
+                        } else {
+                            out.note = std.fmt.allocPrint(a, "[shared workspace: three-way merge failed for {s}; re-read the file]", .{path}) catch "";
+                        }
+                    } else if (base != null and current != null and mine != null) {
+                        out.note = std.fmt.allocPrint(a, "[shared workspace: {s} changed since it was last read; the concurrent edit was not merged automatically]", .{path}) catch "";
+                    } else {
+                        out.note = std.fmt.allocPrint(a, "[shared workspace: {s} changed since it was last read; the earlier contents are unavailable, so it was not merged]", .{path}) catch "";
+                    }
+                } else if (own == null) {
+                    out.note = std.fmt.allocPrint(a, "[shared workspace: you wrote {s} without reading it; re-read it before further edits]", .{path}) catch "";
+                } else {
+                    out.note = std.fmt.allocPrint(a, "[shared workspace: {s} changed outside the tracked agents since you read it; it was not merged]", .{path}) catch "";
+                }
+            }
+        }
+        setSeen(k, s.sid, s.cwd, path, final_hash);
+    }
+
+    // Tell every other live swarm in this directory that the file moved.
+    for (k.agents.children.items) |peer| {
+        if (!peer.swarm or peer.id.len == 0 or std.mem.eql(u8, peer.id, s.sid)) continue;
+        if (!std.mem.eql(u8, peer.scope.cwd, s.cwd)) continue;
+        const seen = findSeen(k, peer.id, path);
+        if (seen == null) continue; // it never read the file
+        if (std.mem.eql(u8, seen.?.hash, final_hash)) continue;
+        const msg = std.fmt.allocPrint(peer.arena.allocator(), "[shared workspace] {s} was changed by another agent. Re-read it before editing; if you have an uncommitted edit, reconcile it with the new contents.\n[live] {s}", .{
+            path, if (out.note.len > 0) out.note else "the new contents are on disk",
+        }) catch continue;
+        peer.steer.append(k.gpa, msg) catch {};
+    }
+    return out;
+}
+
+fn startConflictResolver(k: *Kernel, writer: ?*Child, s: *Scope, path: []const u8) bool {
+    // one resolver per file at a time
+    for (k.agents.children.items) |c| {
+        if (c.conflict_path.len > 0 and std.mem.eql(u8, c.conflict_path, path) and c.state != .done) return false;
+    }
+    var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const parent = if (writer) |w| (w.scope.parent orelse w.scope) else s;
+    const parent_sid = if (writer) |w| w.parent_sid else s.sid;
+    var sids: std.ArrayList([]const u8) = .empty;
+    if (writer) |w| sids.append(a, w.id) catch {};
+    for (k.agents.children.items) |peer| {
+        if (!peer.swarm) continue;
+        if (writer != null and std.mem.eql(u8, peer.id, writer.?.id)) continue;
+        if (!std.mem.eql(u8, peer.scope.cwd, s.cwd)) continue;
+        if (findSeen(k, peer.id, path) == null) continue;
+        sids.append(a, peer.id) catch {};
+    }
+    const task = std.fmt.allocPrint(a, "Resolve the merge conflict in {s}. The file contains conflict markers (<<<<<<<, |||||||, =======, >>>>>>>) from concurrent edits by agents sharing this workspace. Read it, combine both sides so both intents are preserved, and write the result with no conflict markers. Do not change other files. Report what you resolved.", .{path}) catch return false;
+    const desc = std.fmt.allocPrint(a, "resolve {s}", .{util.basename(path)}) catch "resolve conflict";
+    const call_id = util.newId(a, k.io, "sc_") catch "swarm-conflict";
+    _ = spawn(k, a, .{
+        .parent = parent,
+        .call_id = call_id,
+        .profile = &swarm_resolver_profile,
+        .task = task,
+        .description = desc,
+        .context = .fresh,
+        .worktree = false,
+        .background = true,
+        .model = parent.model,
+        .schema = "",
+        .conflict_path = path,
+        .conflict_sids = sids.items,
+    }, .none) catch |e| {
+        k.notice(parent_sid, "swarm conflict resolver could not start: {s}", .{@errorName(e)});
+        return false;
+    };
+    k.notice(parent_sid, "swarm conflict in {s}: resolver started", .{path});
+    return true;
+}
+
+const GitRun = struct { code: i32, out: []const u8 };
+
+fn gitRun(k: *Kernel, a: Allocator, args: []const []const u8, limit: usize) ?GitRun {
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.append(a, "git") catch return null;
+    argv.appendSlice(a, args) catch return null;
+    const r = std.process.run(a, k.io, .{
+        .argv = argv.items,
+        .environ_map = &k.child_env,
+        .stdout_limit = .limited(limit),
+        .stderr_limit = .limited(1 << 20),
+    }) catch return null;
+    const code: i32 = switch (r.term) {
+        .exited => |c| @intCast(c),
+        else => -1,
+    };
+    return .{ .out = r.stdout, .code = code };
+}
+
 // ---- worktrees --------------------------------------------------------------------
 
 const Worktree = struct { path: []const u8, base: []const u8 };
@@ -1037,6 +1979,14 @@ fn worktreeSummary(k: *Kernel, a: Allocator, c: *Child, report: []const u8) []co
         if (commits.len > 0) "\ncommits:\n" else "", commits, if (stat.len > 0) "\nchanges:\n" else "",
         stat,
     }) catch report;
+}
+
+test "swarm conflict helpers" {
+    try std.testing.expect(hasConflictMarkers("x\n<<<<<<< parent\na\n||||||| base\nb\n=======\nc\n>>>>>>> swarm\n"));
+    try std.testing.expect(hasConflictMarkers("<<<<<<< only an opener\n"));
+    try std.testing.expect(!hasConflictMarkers("plain text\n"));
+    try std.testing.expect(isBinary("a\x00b"));
+    try std.testing.expect(!isBinary("a text file"));
 }
 
 test parseProfile {

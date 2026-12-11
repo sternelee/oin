@@ -759,6 +759,34 @@ const Report = struct {
     }
 };
 
+// ---- swarm panel ------------------------------------------------------------------------
+
+/// How much of the swarm panel is open: the strip alone, the strip plus the
+/// selected swarm's activity, or the activity in place of the conversation.
+const SwarmPanel = enum { off, focused, full };
+
+/// One chip of the swarm panel: a live or settled `/swarm` worker of this
+/// session, or a request that has not started yet. Borrowed per frame.
+const SwarmItem = struct {
+    /// The request id: stable from queue to settle, so the selection and the
+    /// age survive the transition to a started session.
+    key: []const u8,
+    /// The child session id ("" until it starts).
+    id: []const u8 = "",
+    description: []const u8,
+    /// Queued requests only: the task, shown in place of the activity tail.
+    task: []const u8 = "",
+    state: oi.subagent.SwarmState = .queued,
+    stopped: bool = false,
+    ended_ms: i64 = 0,
+    tokens_in: i64 = 0,
+    tokens_out: i64 = 0,
+};
+
+/// When the panel first saw a swarm (gpa), for its age: entries record when
+/// they settle but not when they start.
+const SwarmSeen = struct { key: []const u8, ms: i64 };
+
 pub const Ui = struct {
     k: *Kernel,
     gpa: Allocator,
@@ -846,6 +874,23 @@ pub const Ui = struct {
     tick_arena: std.heap.ArenaAllocator,
     /// Kept for the key entry and the approval prompt (gpa).
     owned: std.heap.ArenaAllocator,
+    /// Swarm panel: off shows only the strip above the input box, focused
+    /// adds the selected swarm's activity, full replaces the conversation.
+    swarm_mode: SwarmPanel = .off,
+    swarm_sel: usize = 0,
+    /// Request id of the selected swarm (gpa), so the selection follows the
+    /// same swarm as the list changes.
+    swarm_sel_key: []const u8 = "",
+    swarm_seen: std.ArrayList(SwarmSeen) = .empty,
+    /// Cached activity tail of the selected swarm: `allEvents` runs again
+    /// only when its session head (or the view size) changes. `scratch` is
+    /// per frame, so the cache lives in its own arena.
+    swarm_arena: std.heap.ArenaAllocator,
+    swarm_tail_sid: []const u8 = "",
+    swarm_tail_head: []const u8 = "",
+    swarm_tail_max: usize = 0,
+    swarm_tail_width: usize = 0,
+    swarm_tail: []const []const u8 = &.{},
 
     /// Scratch memory for the current frame or key.
     fn scratch(ui: *Ui) Allocator {
@@ -1413,6 +1458,22 @@ pub const Ui = struct {
             .paste => |t| if (clipboard.filePath(ui.scratch(), ui.io, ui.k.env, t)) |path| return ui.attachPath(path),
             else => {},
         }
+        // the swarm panel: ctrl+g cycles off → focused → full. While it is
+        // open only the selection keys are intercepted (and only while no
+        // draft is being typed); everything else reaches the composer.
+        if (key == .ctrl_g) return ui.swarmCycle();
+        if (ui.swarm_mode != .off and ui.ed.draft.items.len == 0) {
+            switch (key) {
+                .up, .ctrl_p => return ui.swarmMove(-1),
+                .down => return ui.swarmMove(1), // ctrl+n arrives as .down
+                .esc => {
+                    ui.ed.esc_at = 0;
+                    ui.swarm_mode = .off;
+                    return;
+                },
+                else => {},
+            }
+        }
         const a = ui.scratch();
         var menu = Menu.build(&ui.ed, ui.s, a, ui.in_kernel);
         if (ui.busy and ui.ed.draft.items.len == 0 and !menu.visible) {
@@ -1669,6 +1730,11 @@ pub const Ui = struct {
         ui.ed.hist_idx = ui.ed.history.items.len;
         ui.scroll = 0;
         if (text[0] == '/') return ui.runCommand(text);
+        if (ui.s.sid.len > 0 and ui.k.scopeOf(ui.s.sid) != null) {
+            ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
+            ui.setHint("queued · an agent turn is already running");
+            return;
+        }
         if (ui.in_kernel) {
             ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
             ui.setHint("queued · runs when this turn ends");
@@ -1682,10 +1748,11 @@ pub const Ui = struct {
         var words = std.mem.tokenizeAny(u8, line, " \t\n");
         const first: []const u8 = words.next() orelse "/";
         const cmd = repl.find(first[1..]);
+        const session_busy = ui.s.sid.len > 0 and ui.k.scopeOf(ui.s.sid) != null;
         if (cmd == null and repl.isKernelCommand(ui.k, line)) {
-            if (ui.in_kernel) {
+            if (ui.in_kernel or session_busy) {
                 ui.queue.append(ui.gpa, ui.gpa.dupe(u8, line) catch return) catch {};
-                ui.setHint("queued · runs when this turn ends");
+                ui.setHint(if (ui.in_kernel) "queued · runs when this turn ends" else "queued · an agent turn is already running");
                 return;
             }
             return ui.runTurn(line);
@@ -1695,8 +1762,9 @@ pub const Ui = struct {
             ui.quit = true;
             return;
         }
-        if (ui.in_kernel and !repl.is(cmd, "help")) {
-            ui.setHint("commands wait for the turn: ctrl+c cancels it");
+        if ((ui.in_kernel or session_busy) and !repl.is(cmd, "help") and !repl.is(cmd, "swarm")) {
+            ui.queue.append(ui.gpa, ui.gpa.dupe(u8, line) catch return) catch {};
+            ui.setHint(if (ui.in_kernel) "queued · runs when this turn ends" else "queued · an agent turn is already running");
             return;
         }
         if (repl.is(cmd, "new")) {
@@ -1861,6 +1929,267 @@ pub const Ui = struct {
         if (ui.report.token.len > 0) ui.sendResume(&.{});
     }
 
+    // ---- swarm panel ------------------------------------------------------------------
+
+    /// This session's swarms, queued requests first (the `/swarm status` order).
+    fn swarmItems(ui: *Ui, a: Allocator) []SwarmItem {
+        var out: std.ArrayList(SwarmItem) = .empty;
+        const sid = ui.s.sid;
+        for (ui.k.agents.swarm_requests.items) |q| {
+            if (!std.mem.eql(u8, q.parent_sid, sid)) continue;
+            out.append(a, .{ .key = q.id, .description = q.description, .task = q.task }) catch {};
+        }
+        for (ui.k.agents.swarms.items) |e| {
+            if (!std.mem.eql(u8, e.parent_sid, sid)) continue;
+            out.append(a, .{
+                .key = e.request_id,
+                .id = e.id,
+                .description = e.description,
+                .state = e.state,
+                .stopped = e.stopped,
+                .ended_ms = e.ended_ms,
+                .tokens_in = e.tokens_in,
+                .tokens_out = e.tokens_out,
+            }) catch {};
+        }
+        return out.items;
+    }
+
+    /// Keeps the selection on the same swarm (by request id) as swarms come
+    /// and go, notes when each was first seen, and closes the panel when the
+    /// last one is pruned.
+    fn swarmSync(ui: *Ui, items: []const SwarmItem) void {
+        if (items.len == 0) {
+            ui.swarm_sel = 0;
+            ui.swarm_mode = .off;
+            if (ui.swarm_tail_sid.len > 0) {
+                ui.swarm_tail_sid = "";
+                ui.swarm_tail_head = "";
+                ui.swarm_tail = &.{};
+                _ = ui.swarm_arena.reset(.retain_capacity);
+            }
+        } else {
+            var sel: ?usize = null;
+            if (ui.swarm_sel_key.len > 0) {
+                for (items, 0..) |it, i| {
+                    if (std.mem.eql(u8, it.key, ui.swarm_sel_key)) {
+                        sel = i;
+                        break;
+                    }
+                }
+            }
+            ui.swarm_sel = sel orelse @min(ui.swarm_sel, items.len - 1);
+            ui.swarmSelect(items[ui.swarm_sel].key);
+        }
+        var i: usize = 0;
+        while (i < ui.swarm_seen.items.len) {
+            const seen = ui.swarm_seen.items[i];
+            var live = false;
+            for (items) |it| {
+                if (std.mem.eql(u8, it.key, seen.key)) {
+                    live = true;
+                    break;
+                }
+            }
+            if (live) {
+                i += 1;
+            } else {
+                ui.gpa.free(seen.key);
+                _ = ui.swarm_seen.orderedRemove(i);
+            }
+        }
+        for (items) |it| {
+            if (ui.swarmSeenAt(it.key) != null) continue;
+            const key = ui.gpa.dupe(u8, it.key) catch continue;
+            ui.swarm_seen.append(ui.gpa, .{ .key = key, .ms = ui.now() }) catch ui.gpa.free(key);
+        }
+    }
+
+    fn swarmSelect(ui: *Ui, key: []const u8) void {
+        if (std.mem.eql(u8, ui.swarm_sel_key, key)) return;
+        const copy = ui.gpa.dupe(u8, key) catch return;
+        ui.gpa.free(ui.swarm_sel_key);
+        ui.swarm_sel_key = copy;
+    }
+
+    fn swarmSeenAt(ui: *Ui, key: []const u8) ?i64 {
+        for (ui.swarm_seen.items) |seen| {
+            if (std.mem.eql(u8, seen.key, key)) return seen.ms;
+        }
+        return null;
+    }
+
+    /// ctrl+g: off → focused → full page → off (one key; oi has no Alt chords).
+    fn swarmCycle(ui: *Ui) void {
+        if (ui.swarmItems(ui.scratch()).len == 0) {
+            ui.swarm_mode = .off;
+            ui.setHint("no swarm sessions here · /swarm <task> starts one");
+            return;
+        }
+        ui.swarm_mode = switch (ui.swarm_mode) {
+            .off => .focused,
+            .focused => .full,
+            .full => .off,
+        };
+    }
+
+    fn swarmMove(ui: *Ui, delta: i64) void {
+        const items = ui.swarmItems(ui.scratch());
+        if (items.len == 0) return;
+        const n: i64 = @intCast(items.len);
+        ui.swarm_sel = @intCast(@mod(@as(i64, @intCast(ui.swarm_sel)) + delta, n));
+        ui.swarmSelect(items[ui.swarm_sel].key);
+    }
+
+    /// The selected swarm's activity tail; `allEvents` runs again only when
+    /// its session head moves (the panel arena holds the cache).
+    fn swarmTail(ui: *Ui, sid: []const u8, max: usize, width: usize) []const []const u8 {
+        const info = (ui.k.store.getSession(ui.scratch(), sid) catch null) orelse return &.{};
+        if (ui.swarm_tail_max == max and ui.swarm_tail_width == width and
+            std.mem.eql(u8, ui.swarm_tail_sid, info.id) and std.mem.eql(u8, ui.swarm_tail_head, info.head))
+            return ui.swarm_tail;
+        _ = ui.swarm_arena.reset(.retain_capacity);
+        const a = ui.swarm_arena.allocator();
+        ui.swarm_tail_sid = a.dupe(u8, info.id) catch "";
+        ui.swarm_tail_head = a.dupe(u8, info.head) catch "";
+        ui.swarm_tail_max = max;
+        ui.swarm_tail_width = width;
+        ui.swarm_tail = oi.checkpoint.tailLines(a, &ui.k.store, info.id, max, width) catch &.{};
+        return ui.swarm_tail;
+    }
+
+    /// What the panel shows for one swarm: its activity tail, or its task
+    /// while it has not started yet.
+    fn swarmLines(ui: *Ui, it: SwarmItem, max: usize, width: usize) []const []const u8 {
+        if (max == 0) return &.{};
+        if (it.id.len > 0) {
+            const tail = ui.swarmTail(it.id, max, width);
+            if (tail.len > 0) return tail;
+            return &.{"(no activity yet)"};
+        }
+        const task = if (it.task.len > 0) it.task else it.description;
+        var lines: std.ArrayList([]const u8) = .empty;
+        var ls = std.mem.splitScalar(u8, util.trimSpace(task), '\n');
+        while (ls.next()) |l| {
+            if (lines.items.len == max) break;
+            lines.append(ui.scratch(), util.firstLine(l, width)) catch break;
+        }
+        return lines.items;
+    }
+
+    fn swarmAge(ui: *Ui, buf: []u8, it: SwarmItem) []const u8 {
+        const settled = it.state == .done or it.state == .failed;
+        const end = if (settled and it.ended_ms > 0) it.ended_ms else ui.now();
+        const secs: u64 = @intCast(@divTrunc(@max(end - (ui.swarmSeenAt(it.key) orelse end), 0), 1000));
+        if (secs < 60) return std.fmt.bufPrint(buf, "{d}s", .{secs}) catch "?";
+        if (secs < 3600) return std.fmt.bufPrint(buf, "{d}m", .{secs / 60}) catch "?";
+        return std.fmt.bufPrint(buf, "{d}h", .{secs / 3600}) catch "?";
+    }
+
+    fn swarmGlyph(ui: *Ui, it: SwarmItem) []const u8 {
+        if (it.stopped) return "■";
+        return switch (it.state) {
+            .queued => "·",
+            .running => ui.spinner(),
+            .done => "✓",
+            .failed => "✗",
+        };
+    }
+
+    fn swarmColor(it: SwarmItem) u32 {
+        if (it.stopped) return scr.gray;
+        return switch (it.state) {
+            .queued => scr.gray,
+            .running => scr.yellow,
+            .done => scr.green,
+            .failed => scr.red,
+        };
+    }
+
+    fn swarmState(it: SwarmItem) []const u8 {
+        return if (it.stopped) "stopped" else @tagName(it.state);
+    }
+
+    fn swarmShortId(it: SwarmItem) []const u8 {
+        return if (it.id.len > 0) oi.subagent.shortId(it.id) else "(queued)";
+    }
+
+    /// The always-visible strip above the input box: one chip per swarm,
+    /// then the active count and (when the panel is off) the ctrl+g hint.
+    fn drawSwarmStrip(ui: *Ui, items: []const SwarmItem, y: i32) void {
+        const b = &ui.cur;
+        const W = b.w;
+        var active: usize = 0;
+        for (items) |it| {
+            if (it.state == .running or it.state == .queued) active += 1;
+        }
+        const right = if (ui.swarm_mode == .off)
+            ui.fmt("{d}/{d} active · ctrl+g", .{ active, items.len })
+        else
+            ui.fmt("{d}/{d} active", .{ active, items.len });
+        const rx = W - 1 - scr.strWidth(right);
+        _ = b.text(rx, y, right, .{ .fg = scr.gray });
+        var x = b.text(1, y, "◆", .{ .fg = scr.cyan, .attrs = .{ .bold = true } }) + 1;
+        for (items, 0..) |it, i| {
+            var ab: [16]u8 = undefined;
+            const body = ui.fmt("{s} {s} {s}", .{ swarmShortId(it), util.firstLine(it.description, 24), ui.swarmAge(&ab, it) });
+            const cw = 2 + scr.strWidth(body); // glyph + space + body
+            if (x + cw + 1 > rx) break;
+            const is_sel = ui.swarm_mode != .off and i == ui.swarm_sel;
+            const bg: u32 = if (is_sel) scr.sel_bg else 0;
+            if (is_sel) b.fill(x - 1, y, cw + 2, 1, .{ .bg = bg });
+            const gx = b.text(x, y, ui.swarmGlyph(it), .{ .fg = swarmColor(it), .bg = bg });
+            _ = b.text(gx + 1, y, body, .{ .bg = bg, .attrs = .{ .bold = is_sel } });
+            x += cw + 2;
+        }
+    }
+
+    /// Focused mode: the selected swarm's latest activity in a box above the
+    /// strip, bottom-anchored like a terminal.
+    fn drawSwarmDetail(ui: *Ui, it: SwarmItem, lines: []const []const u8, y: i32) void {
+        const b = &ui.cur;
+        const w = b.w;
+        const hh: i32 = @as(i32, @intCast(lines.len)) + 2;
+        b.box(0, y, w, hh, .{ .fg = scr.border }, .{
+            .title = ui.fmt("swarm {s} · {s}", .{ swarmShortId(it), swarmState(it) }),
+            .title_st = .{ .fg = scr.cyan, .attrs = .{ .bold = true } },
+            .foot = ui.fmt("↑↓ select · ctrl+g full · esc close · /swarm stop {s}", .{swarmShortId(it)}),
+        });
+        for (lines, 0..) |l, i| {
+            _ = b.textW(2, y + 1 + @as(i32, @intCast(i)), l, .{}, w - 4);
+        }
+    }
+
+    /// Full mode: the conversation area becomes the selected swarm's
+    /// activity, with a one-line header (id, state, age, tokens).
+    fn drawSwarmFull(ui: *Ui, it: SwarmItem, y: i32, hh: i32) void {
+        const b = &ui.cur;
+        const w = b.w;
+        if (hh <= 0) return;
+        var tb: [32]u8 = undefined;
+        var ob: [32]u8 = undefined;
+        var ab: [16]u8 = undefined;
+        var x = b.text(2, y, "◆", .{ .fg = scr.cyan, .attrs = .{ .bold = true } });
+        x = b.text(x + 1, y, ui.fmt("swarm {s}", .{swarmShortId(it)}), .{ .attrs = .{ .bold = true } });
+        // usage is recorded when the worker settles; a running one has none yet
+        const usage = if (it.tokens_in + it.tokens_out > 0)
+            ui.fmt("· {s} · {s} · {s}/{s} tok", .{ swarmState(it), ui.swarmAge(&ab, it), util.humanTokens(&tb, it.tokens_in), util.humanTokens(&ob, it.tokens_out) })
+        else
+            ui.fmt("· {s} · {s}", .{ swarmState(it), ui.swarmAge(&ab, it) });
+        x = b.text(x + 1, y, usage, .{ .fg = scr.gray });
+        _ = b.textW(x + 2, y, util.firstLine(it.description, 60), .{ .fg = scr.gray }, w - x - 4);
+        if (hh <= 1) return;
+        const lines = ui.swarmLines(it, @intCast(hh - 1), @intCast(@max(w - 4, 20)));
+        if (lines.len == 0) {
+            _ = b.text(2, y + hh - 1, "(no activity yet)", .{ .fg = scr.gray });
+            return;
+        }
+        const n: i32 = @intCast(lines.len);
+        for (lines, 0..) |l, i| {
+            _ = b.textW(2, y + hh - n + @as(i32, @intCast(i)), l, .{}, w - 4);
+        }
+    }
+
     // ---- drawing ----------------------------------------------------------------------
 
     fn spinner(ui: *Ui) []const u8 {
@@ -1918,8 +2247,33 @@ pub const Ui = struct {
         const status_y = H - 1;
         const box_y = status_y - box_h;
 
+        // swarm panel: the strip sits directly above the input box and the
+        // conversation shrinks for it; in full mode the selected swarm's
+        // activity takes the conversation's place
+        const swarm_items = ui.swarmItems(a);
+        ui.swarmSync(swarm_items); // mode != .off implies swarm_items.len > 0
+        const strip_h: i32 = if (swarm_items.len > 0) 1 else 0;
+        const strip_y = box_y - strip_h;
+        var detail: []const []const u8 = &.{};
+        if (ui.swarm_mode == .focused) {
+            // never taller than the room above the strip: a short terminal
+            // drops the detail box instead of drawing over the header
+            const max_detail = @max(0, @min(8, strip_y - 3));
+            if (max_detail > 0) detail = ui.swarmLines(swarm_items[ui.swarm_sel], @intCast(max_detail), @intCast(@max(W - 6, 20)));
+            detail = ui.swarmLines(swarm_items[ui.swarm_sel], @intCast(max_detail), @intCast(@max(W - 6, 20)));
+        }
+        const detail_h: i32 = if (detail.len > 0) @as(i32, @intCast(detail.len)) + 2 else 0;
         ui.drawHeader(W);
-        ui.drawTranscript(2, 1, W - 4, box_y - 1);
+        if (ui.swarm_mode == .full) {
+            ui.drawSwarmFull(swarm_items[ui.swarm_sel], 1, strip_y - 1);
+            ui.tr = .{ .x = 2, .y = 1, .w = W - 4, .hh = 0 }; // no transcript under the mouse
+        } else {
+            ui.drawTranscript(2, 1, W - 4, strip_y - detail_h - 1);
+        }
+        if (strip_h > 0) {
+            if (detail_h > 0) ui.drawSwarmDetail(swarm_items[ui.swarm_sel], detail, strip_y - detail_h);
+            ui.drawSwarmStrip(swarm_items, strip_y);
+        }
         if (ui.toast.items.len > 0 and armed(ui.io, ui.toast_at, 2000)) {
             const msg = ui.fmt("✓ {s}", .{ui.toast.items});
             const tw = scr.strWidth(msg) + 4;
@@ -1968,6 +2322,10 @@ pub const Ui = struct {
         } else if (menu.visible) {
             ui.drawMenu(&menu, box_y);
             right = "↑↓ move · tab complete · enter select · esc close";
+        } else if (ui.swarm_mode == .full) {
+            right = "↑↓ select · ctrl+g back · esc close";
+        } else if (ui.swarm_mode == .off and swarm_items.len > 0) {
+            right = "ctrl+g swarm";
         }
         ui.drawStatus(status_y, right);
     }
@@ -2405,9 +2763,13 @@ pub const Ui = struct {
         ui.prev.deinit(ui.gpa);
         ui.keys.deinit();
         ui.ed.deinit();
+        ui.gpa.free(ui.swarm_sel_key);
+        for (ui.swarm_seen.items) |seen| ui.gpa.free(seen.key);
+        ui.swarm_seen.deinit(ui.gpa);
         ui.loop_arena.deinit();
         ui.tick_arena.deinit();
         ui.owned.deinit();
+        ui.swarm_arena.deinit();
     }
 };
 
@@ -2480,6 +2842,7 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
         .loop_arena = .init(gpa),
         .tick_arena = .init(gpa),
         .owned = .init(gpa),
+        .swarm_arena = .init(gpa),
         .mode_seen = k.cfg.mode,
         .report = if (k.cfg.no_save) .{} else .{ .token = opts.resume_token, .cmd = opts.resume_cmd },
     };
@@ -2537,8 +2900,8 @@ pub fn run(k: *Kernel, s: *repl.Session, line_sink: u32, opts: Options) ?u8 {
         was_armed = any_armed;
         var timeout: i32 = 250;
         if (any_armed) timeout = 100;
-        // background agents keep running while the prompt is idle
-        if (bg_active) {
+        // background agents (and swarm workers) keep running while the prompt is idle
+        if (bg_active or k.agents.swarmActive()) {
             k.pumpFor(20);
             timeout = 30;
         } else if (k.timerDueIn()) |ms| {

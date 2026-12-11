@@ -824,6 +824,185 @@ rm -rf "$W/.oi/plugins"
 check "worktree isolation keeps the checkout clean" '[ ! -e "$WG/wt.txt" ] && ls "$XDG_DATA_HOME"/oi/worktrees/wgit/*/wt.txt >/dev/null 2>&1 && grep -q "\[worktree " "$T/sa6.rec"' "$out"
 
 # ---------------------------------------------------------------------------
+section "swarm sessions"
+WS="$T/wsw"; mkdir -p "$WS"
+(cd "$WS" && git init -q && git config user.email t@t && git config user.name t && printf 'base\n' > base.txt && git add . && git commit -qm init)
+OLD_DB=$OI_DB; export OI_DB="$T/sw.db"
+mock sw1 <<'EOF'
+{"agent":"swarm","tool":"write","input":{"path":"sw.txt","content":"from swarm\n"}}
+{"agent":"swarm","text":"wrote sw.txt"}
+{"text":"parent start"}
+{"text":"I see the swarm result."}
+EOF
+out=$(cd "$WS" && printf '/swarm write sw.txt\nhello\n' | OI_MOCK_SCRIPT="$T/sw1.jsonl" OI_MOCK_RECORD="$T/sw1.rec" timeout 60 "$OI" --yolo 2>&1); rc=$?
+check "swarm starts from a slash command" '[ $rc = 0 ] && grep -q "swarm .* started" <<<"$out" && grep -q "shares this working tree and branch" <<<"$out" && grep -q "swarm: write sw.txt" <<<"$out"' "$out"
+check "swarm changes are live in the parent workspace" '[ "$(cat "$WS/sw.txt")" = "from swarm" ]'
+check "the parent sees the report and is woken" 'grep -q "I see the swarm result." <<<"$out"'
+check "swarm records a report and a child session, without merging" 'python3 - "$OI_DB" <<'"'"'EOF'"'"'
+import json,sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+evs=[(k,json.loads(bytes(p))) for k,p in db.execute("select kind,payload from events where kind in ('"'"'swarm_merge'"'"','"'"'agent_report'"'"')")]
+assert not [v for k,v in evs if k=="swarm_merge"], evs
+r=[v for k,v in evs if k=="agent_report"][0]
+assert r["agent"]=="swarm" and "wrote sw.txt" in r["report"], r
+assert "shared the workspace" in r["report"], r
+assert db.execute("select agent from sessions where parent_session is not null").fetchone()[0]=="swarm"
+EOF'
+check "swarm creates no worktree" '[ "$(cd "$WS" && git worktree list | wc -l | tr -d " ")" = 1 ]' "$(cd "$WS" && git worktree list)"
+out=$(cd "$WS" && printf '/swarm status\n/swarm stop all\n' | OI_MOCK_SCRIPT="$T/sw1.jsonl" timeout 20 "$OI" --yolo 2>&1)
+check "/swarm status and stop are available" 'grep -q "no swarm sessions" <<<"$out" && grep -q "no matching swarm sessions" <<<"$out"' "$out"
+out=$(cd "$WS" && printf '/swarm stop bogus\n' | OI_MOCK_SCRIPT="$T/sw1.jsonl" timeout 20 "$OI" --yolo 2>&1)
+check "/swarm stop rejects an unknown target" 'grep -q "usage: /swarm stop" <<<"$out" && ! grep -q "swarm .* started" <<<"$out"' "$out"
+
+# several swarms in one repository write the shared workspace at once
+WS3="$T/wsw3"; mkdir -p "$WS3"
+(cd "$WS3" && git init -q && git config user.email t@t && git config user.name t && printf 'base\n' > base.txt && git add . && git commit -qm init)
+export OI_DB="$T/sw3.db"
+mock sw3 <<'EOF'
+{"agent":"swarm","tool":"write","input":{"path":"a.txt","content":"a\n"},"delay_ms":300}
+{"agent":"swarm","tool":"write","input":{"path":"b.txt","content":"b\n"},"delay_ms":300}
+{"agent":"swarm","text":"one done"}
+{"agent":"swarm","text":"two done"}
+{"text":"parent"}
+{"text":"parent woke"}
+EOF
+out=$(cd "$WS3" && printf '/swarm write a.txt\n/swarm write b.txt\nhello\n' | OI_MOCK_SCRIPT="$T/sw3.jsonl" timeout 90 "$OI" --yolo 2>&1); rc=$?
+check "two swarms run in one repository and write live files" '[ $rc = 0 ] && [ "$(cat "$WS3/a.txt")" = "a" ] && [ "$(cat "$WS3/b.txt")" = "b" ] && [ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(\"select count(*) from events where kind=\x27agent_report\x27\").fetchone()[0])" "$OI_DB")" = 2 ] && [ "$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(\"select count(*) from events where kind=\x27swarm_merge\x27\").fetchone()[0])" "$OI_DB")" = 0 ]' "$out"
+check "the two swarms share the checkout, with no worktrees" '[ "$(cd "$WS3" && git worktree list | wc -l | tr -d " ")" = 1 ] && grep -q "parent woke" <<<"$out"' "$out"
+
+# concurrent edits to different lines merge automatically, with no resolver
+WS2="$T/wsw2"; mkdir -p "$WS2"
+(cd "$WS2" && git init -q && git config user.email t@t && git config user.name t && printf 'one\ntwo\nthree\n' > f.txt && git add . && git commit -qm init)
+export OI_DB="$T/sw2.db"
+mock sw2 <<'EOF'
+{"agent":"swarm","tool":"read","input":{"path":"f.txt"}}
+{"agent":"swarm","tool":"edit","input":{"path":"f.txt","old_string":"one","new_string":"ONE"},"delay_ms":1200}
+{"tool":"edit","input":{"path":"f.txt","old_string":"three","new_string":"THREE"}}
+{"text":"parent wrote"}
+{"agent":"swarm","text":"swarm wrote f.txt"}
+EOF
+out=$(cd "$WS2" && printf '/swarm edit line one\nhello\n' | OI_MOCK_SCRIPT="$T/sw2.jsonl" OI_MOCK_RECORD="$T/sw2.rec" timeout 90 "$OI" --yolo 2>&1); rc=$?
+check "non-conflicting swarm edits merge automatically" '[ $rc = 0 ] && [ "$(cat "$WS2/f.txt")" = "$(printf "ONE\ntwo\nTHREE")" ] && python3 - "$OI_DB" <<'"'"'EOF'"'"'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+hits=[bytes(p) for (p,) in db.execute("select payload from events where kind='"'"'tool_result'"'"'")]
+assert any(b"merged a concurrent swarm edit" in p for p in hits), hits
+EOF' "$out"
+check "no resolver is needed for a clean three-way merge" '[ "$(python3 - "$OI_DB" <<'"'"'EOF'"'"'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+print(db.execute("select count(*) from sessions where agent='"'"'swarm-resolver'"'"'").fetchone()[0])
+EOF
+)" = 0 ]'
+
+# overlapping edits conflict; the harness starts a resolver in the same tree
+WS4="$T/wsw4"; mkdir -p "$WS4"
+(cd "$WS4" && git init -q && git config user.email t@t && git config user.name t && printf 'base\n' > g.txt && git add . && git commit -qm init)
+export OI_DB="$T/sw4.db"
+mock sw4 <<'EOF'
+{"agent":"swarm","tool":"read","input":{"path":"g.txt"}}
+{"agent":"swarm","tool":"write","input":{"path":"g.txt","content":"swarm\n"},"delay_ms":1200}
+{"tool":"write","input":{"path":"g.txt","content":"parent\n"}}
+{"agent":"swarm-resolver","tool":"write","input":{"path":"g.txt","content":"resolved\n"}}
+{"text":"parent wrote"}
+{"agent":"swarm","text":"swarm wrote g.txt"}
+{"agent":"swarm-resolver","text":"resolved the conflict"}
+EOF
+out=$(cd "$WS4" && printf '/swarm write g.txt\nhello\n' | OI_MOCK_SCRIPT="$T/sw4.jsonl" OI_MOCK_RECORD="$T/sw4.rec" timeout 90 "$OI" --yolo 2>&1); rc=$?
+check "a shared-workspace conflict is resolved automatically" '[ $rc = 0 ] && [ "$(cat "$WS4/g.txt")" = "resolved" ] && ! grep -q "<<<<<<<" "$WS4/g.txt" && grep -q "resolved by" <<<"$out"' "$out"
+check "conflict leaves a resolver session and a change notice" 'python3 - "$OI_DB" <<'"'"'EOF'"'"'
+import json,sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+assert db.execute("select count(*) from sessions where agent='"'"'swarm-resolver'"'"'").fetchone()[0]==1
+steers=[json.loads(bytes(p)) for (p,) in db.execute("select payload from events where kind='"'"'steer'"'"'")]
+assert any("shared workspace" in s.get("text","") for s in steers), steers
+EOF'
+check "the shared workspace still has no worktree" '[ "$(cd "$WS4" && git worktree list | wc -l | tr -d " ")" = 1 ]'
+
+# two swarm workers on one file: both reads happen first, then both writes
+WS5="$T/wsw5"; mkdir -p "$WS5"
+(cd "$WS5" && git init -q && git config user.email t@t && git config user.name t && printf 'base\n' > h.txt && git add . && git commit -qm init)
+export OI_DB="$T/sw5.db"
+mock sw5 <<'EOF'
+{"agent":"swarm","tool":"read","input":{"path":"h.txt"}}
+{"agent":"swarm","tool":"read","input":{"path":"h.txt"}}
+{"agent":"swarm","tool":"write","input":{"path":"h.txt","content":"A\n"},"delay_ms":800}
+{"agent":"swarm","tool":"write","input":{"path":"h.txt","content":"B\n"},"delay_ms":800}
+{"agent":"swarm","text":"one done"}
+{"agent":"swarm","text":"two done"}
+{"agent":"swarm-resolver","tool":"write","input":{"path":"h.txt","content":"resolved\n"}}
+{"agent":"swarm-resolver","text":"resolved"}
+{"text":"parent"}
+{"text":"parent done"}
+EOF
+out=$(cd "$WS5" && printf '/swarm edit h.txt\n/swarm edit h.txt\nhello\n' | OI_MOCK_SCRIPT="$T/sw5.jsonl" timeout 90 "$OI" --yolo 2>&1); rc=$?
+check "two swarms editing one file resolve their conflict" '[ $rc = 0 ] && [ "$(cat "$WS5/h.txt")" = "resolved" ] && grep -q "resolved by" <<<"$out"' "$out"
+check "the two swarm workers and their resolver stay in the checkout" '[ "$(cd "$WS5" && git worktree list | wc -l | tr -d " ")" = 1 ] && [ "$(python3 - "$OI_DB" <<'"'"'EOF'"'"'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+print(db.execute("select count(*) from sessions where agent='"'"'swarm'"'"'").fetchone()[0])
+EOF
+)" = 2 ]'
+
+# a write that lands while a resolver owns the file is rolled back, then resolved
+WS6="$T/wsw6"; mkdir -p "$WS6"
+(cd "$WS6" && git init -q && git config user.email t@t && git config user.name t && printf 'base\n' > l.txt && git add . && git commit -qm init)
+export OI_DB="$T/sw6.db"
+mock sw6 <<'EOF'
+{"tool":"read","input":{"path":"l.txt"}}
+{"tool":"write","input":{"path":"l.txt","content":"parent\n"}}
+{"tool":"bash","input":{"command":"sleep 2"}}
+{"tool":"write","input":{"path":"l.txt","content":"late\n"}}
+{"text":"parent done"}
+{"agent":"swarm","tool":"read","input":{"path":"l.txt"}}
+{"agent":"swarm","tool":"write","input":{"path":"l.txt","content":"swarm\n"},"delay_ms":800}
+{"agent":"swarm","text":"swarm done"}
+{"agent":"swarm-resolver","tool":"write","input":{"path":"l.txt","content":"resolved\n"},"delay_ms":2500}
+{"agent":"swarm-resolver","text":"resolved"}
+EOF
+out=$(cd "$WS6" && printf '/swarm write l.txt\nhello\n' | OI_MOCK_SCRIPT="$T/sw6.jsonl" timeout 60 "$OI" --yolo 2>&1); rc=$?
+rolled=$(python3 - "$OI_DB" <<'EOF'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+print(sum(1 for (p,) in db.execute("select payload from events where kind='tool_result'") if b"rolled back" in bytes(p)))
+EOF
+)
+check "a late write during resolution is rolled back" '[ $rc = 0 ] && [ "$rolled" -gt 0 ] && [ "$(cat "$WS6/l.txt")" = "resolved" ]' "$out"
+resolver_n=$(python3 - "$OI_DB" <<'EOF'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+print(db.execute("select count(*) from sessions where agent='swarm-resolver'").fetchone()[0])
+EOF
+)
+check "the late-write rollback leaves one resolver and no worktree" '[ "$resolver_n" = 1 ] && [ "$(cd "$WS6" && git worktree list | wc -l | tr -d " ")" = 1 ]'
+
+# a write after the swarm settled is a plain write: what it read is not a
+# merge base for unrelated later changes (the sharing window is closed)
+WS7="$T/wsw7"; mkdir -p "$WS7"
+(cd "$WS7" && git init -q && git config user.email t@t && git config user.name t && printf 'seed\n' > seed.txt && git add . && git commit -qm init)
+export OI_DB="$T/sw7.db"
+mock sw7 <<'EOF'
+{"tool":"write","input":{"path":"f.txt","content":"one\ntwo\n"}}
+{"text":"made f.txt"}
+{"agent":"swarm","tool":"read","input":{"path":"f.txt"}}
+{"agent":"swarm","text":"read f.txt"}
+{"tool":"bash","input":{"command":"sleep 3"}}
+{"tool":"bash","input":{"command":"printf 'one\nTWO\nthree\n' > f.txt"}}
+{"tool":"write","input":{"path":"f.txt","content":"brand new\n"}}
+{"text":"blind write done"}
+{"text":"woke"}
+EOF
+out=$(cd "$WS7" && printf 'make f.txt\n/swarm read f.txt\ngo\n' | OI_MOCK_SCRIPT="$T/sw7.jsonl" timeout 90 "$OI" --yolo 2>&1); rc=$?
+check "a write after the swarm settled is not merged against its old read" '[ $rc = 0 ] && [ "$(cat "$WS7/f.txt")" = "$(printf "brand new")" ] && ! grep -q "<<<<<<<" "$WS7/f.txt" && ! grep -q "shared workspace" <<<"$out"' "$out"
+check "the settled swarm leaves no resolver and no merge" '[ "$(python3 - "$OI_DB" <<'"'"'EOF'"'"'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+print(db.execute("select count(*) from sessions where agent='"'"'swarm-resolver'"'"'").fetchone()[0])
+EOF
+)" = 0 ]'
+export OI_DB="$OLD_DB"
+
+# ---------------------------------------------------------------------------
 section "Session titles"
 W="$T/wti"; mkdir -p "$W"
 mock ti <<'EOF'
@@ -995,6 +1174,99 @@ check "clicking the scrollbar track scrolls there" 'grep -q "^scrollbar-jumped" 
 check "clicking the status bar mode opens its picker" 'grep -q "^footer-picker" <<<"$out"' "$out"
 check "ctrl+d exits cleanly" 'grep -q "^exit 0" <<<"$out"' "$out"
 check "the picked mode survives a restart" 'grep -q "^restarted-in-auto" <<<"$out" && grep -q "\"permission_mode\": \"auto\"" "$T/config/oi/config.json"' "$out"
+# The swarm panel: with a worker alive (its second read is delayed), the strip
+# above the input box lists it; ctrl+g focuses it (the detail box tails its
+# live activity, typing still reaches the composer), a second ctrl+g shows the
+# full page, esc closes the panel. A separate pty run: the block above may
+# leave its child behind on hosts where the exit-path drain blocks.
+mock swui <<'EOF'
+{"agent":"swarm","tool":"read","input":{"path":"notes.txt"}}
+{"agent":"swarm","tool":"read","input":{"path":"notes.txt"},"delay_ms":4000}
+{"agent":"swarm","text":"read it twice"}
+{"text":"PARENT SAW THE REPORT"}
+EOF
+out=$(cd "$W" && OI_MOCK_SCRIPT="$T/swui.jsonl" timeout 60 env -u WAYLAND_DISPLAY -u DISPLAY python3 -I - "$OI" <<'EOF' 2>&1
+import codecs, fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata
+W, H = 100, 30
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1], "--yolo"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
+cells = [[(" ", False)] * W for _ in range(H)]
+cx = cy = 0; pend = ""; dec = codecs.getincrementaldecoder("utf-8")("replace")
+def feed(data):
+    global cx, cy, pend, cells
+    t = pend + dec.decode(data); pend = ""; i = 0
+    while i < len(t):
+        ch = t[i]
+        if t.startswith("\x1b]", i):  # OSC
+            j = t.find("\x07", i)
+            if j < 0: pend = t[i:]; return
+            i = j + 1; continue
+        if ch == "\x1b":
+            m = re.compile(r"\x1b\[([0-9;?<]*)([@-~])").match(t, i)
+            if not m:
+                if len(t) - i < 32: pend = t[i:]; return
+                i += 1; continue
+            ps, f = m.group(1), m.group(2); i = m.end()
+            if f == "H":
+                r, _, c = ps.partition(";"); cy, cx = int(r or 1) - 1, int(c or 1) - 1
+            elif f == "J" and ps == "2":
+                cells = [[(" ", False)] * W for _ in range(H)]
+            continue
+        i += 1
+        if ch in "\r\n" or ord(ch) < 32: continue
+        if 0 <= cy < H and 0 <= cx < W: cells[cy][cx] = (ch, False)
+        cx += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+def screen(): return "\n".join("".join(c for c, _ in row) for row in cells)
+def until(s, t=10):
+    end = time.time() + t
+    while s not in screen() and time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try: feed(os.read(fd, 65536))
+            except OSError: break
+    assert s in screen(), s + "\n" + screen()
+open("notes.txt", "w").write("swarm-tail-marker\n")
+until("type / for commands")
+os.write(fd, b"/swarm read notes.txt\r")
+until("1/1 active · ctrl+g")
+m = re.search(r"swarm (s_\w+) started", screen())
+assert m, screen()
+sid = m.group(1)
+strip = next(r for r in map(lambda row: "".join(c for c, _ in row), cells) if "active · ctrl+g" in r)
+assert sid in strip, strip
+print("swarm-strip-ok")
+os.write(fd, b"\x07")  # ctrl+g: focused
+until("swarm-tail-marker", 20)
+until("ctrl+g full")
+os.write(fd, b"zzz")
+until("zzz")
+os.write(fd, b"\x15")  # ctrl+u clears the draft
+print("swarm-focus-ok")
+os.write(fd, b"\x07")  # ctrl+g: full page
+until("ctrl+g back")  # the full page's status hint
+hdr = re.search(r"swarm s_\w+ · (running|done) · \d+[smh]( · \S+/\S+ tok)?", screen())
+assert hdr and "swarm-tail-marker" in screen(), screen()
+print("swarm-full-ok")
+os.write(fd, b"\x1b")
+until("started")
+print("swarm-esc-ok")
+until("PARENT SAW THE REPORT", 25)
+until("0/1 active", 25)
+os.write(fd, b"\x04")
+while True:
+    try:
+        d = os.read(fd, 65536)
+        if not d: break
+    except OSError:
+        break
+_, status = os.waitpid(pid, 0)
+print("swarm-exit", os.waitstatus_to_exitcode(status))
+EOF
+)
+check "UI: the swarm strip lists a running worker and the ctrl+g hint" 'grep -q "^swarm-strip-ok" <<<"$out"' "$out"
+check "UI: ctrl+g focuses a swarm and tails its live activity, typing still reaches the composer" 'grep -q "^swarm-focus-ok" <<<"$out"' "$out"
+check "UI: a second ctrl+g goes full page and esc returns to the transcript" 'grep -q "^swarm-full-ok" <<<"$out" && grep -q "^swarm-esc-ok" <<<"$out" && grep -q "^swarm-exit 0" <<<"$out"' "$out"
 W="$T/w-model"; mkdir -p "$W"
 out=$(cd "$W" && printf '/model deepseek/deepseek-v4-pro\n/effort max\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1 \
 	&& printf '/status\n' | XDG_CONFIG_HOME="$T/config-model" timeout 30 "$OI" 2>&1)
@@ -1562,6 +1834,55 @@ mock t2 <<'EOF'
 EOF
 SCRIPT=t2; out=$(OSC7577_TOKEN=test-token-0123456789abcdef run "$W" --yolo -p "x" 2>&1)
 check "the terminal's resume token never reaches a child" 'grep -q "resume-token=\\[\\]" <<<"$out"' "$out"
+
+# a swarm starts while the parent turn is still waiting on the model
+W="$T/wtui-sw"; mkdir -p "$W"
+(cd "$W" && git init -q && git config user.email t@t && git config user.name t && printf 'base\n' > base.txt && git add . && git commit -qm init)
+mock swt <<'EOF'
+{"tool":"write","input":{"path":"p.txt","content":"parent dirty\n"}}
+{"text":"parent first","delay_ms":1500}
+{"agent":"swarm","tool":"write","input":{"path":"sw.txt","content":"from parallel swarm\n"}}
+{"agent":"swarm","text":"wrote sw.txt"}
+{"text":"PARENT SAW THE SWARM"}
+EOF
+out=$(cd "$W" && OI_MOCK_SCRIPT="$T/swt.jsonl" OI_MOCK_RECORD="$T/swt.rec" timeout 40 env -u WAYLAND_DISPLAY -u DISPLAY python3 -I - "$OI" <<'PY' 2>&1
+import fcntl, os, pty, select, struct, sys, termios, threading, time
+pid, fd = pty.fork()
+if pid == 0: os.execv(sys.argv[1], [sys.argv[1], "--yolo"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+buf = bytearray(); lock = threading.Lock(); stop = False
+def reader():
+    while not stop:
+        try: data = os.read(fd, 65536)
+        except OSError: break
+        if not data: break
+        with lock: buf.extend(data)
+threading.Thread(target=reader, daemon=True).start()
+def wait(s, t=20):
+    end = time.time() + t
+    while time.time() < end:
+        with lock:
+            if s in buf: return True
+        time.sleep(0.05)
+    return False
+if not wait(b"type / for commands"): os._exit(1)
+os.write(fd, b"parent turn\r")
+time.sleep(0.5)
+os.write(fd, b"/swarm write sw.txt\r")
+if not wait(b"started", 5): os._exit(3)
+if not wait(b"PARENT SAW THE SWARM", 25): os._exit(4)
+sys.stdout.write(buf.decode("utf-8", "replace"))
+print("parallel-swarm-ok")
+os.write(fd, b"\x04")
+time.sleep(0.5)
+stop = True
+try: os.kill(pid, 9)
+except OSError: pass
+os.waitpid(pid, 0)
+PY
+)
+check "UI: /swarm starts while the parent turn is still running" '[ "$(cat "$W/sw.txt")" = "from parallel swarm" ] && [ "$(cat "$W/p.txt")" = "parent dirty" ] && grep -q "parallel-swarm-ok" <<<"$out" && grep -q "swarm .* started" <<<"$out" && grep -q "PARENT SAW THE SWARM" <<<"$out"' "$out"
+check "UI: the parallel swarm shares the checkout without a worktree" '[ "$(cd "$W" && git worktree list | wc -l | tr -d " ")" = 1 ]'
 
 section "CLI · --no-save and --prompt-file"
 W="$T/wcli"; mkdir -p "$W"
